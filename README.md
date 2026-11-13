@@ -281,6 +281,13 @@ truth:
    benchmarks, quality, warmup, and generated-state inspection.
 6. Store only structured, non-secret repository facts through `context_memory`.
 
+The project measurement matrix reads quality measurements from generated
+project state. Run `context_admin(mode="quality_eval")` after changing the
+project to evaluate `benchmarks/corpora/native-quality.json`; the monitor then
+shows anchor recall and retrieval noise with the corpus and evaluation time.
+Results become insufficient when the corpus, project identity, or indexed
+repository snapshot no longer matches the evaluation.
+
 Recommended Codex configuration:
 
 ```toml

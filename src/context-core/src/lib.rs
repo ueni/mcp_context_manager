@@ -68,7 +68,7 @@ use std::{
     time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use context_index::{
     Chunk, IndexSnapshot, IndexStats, ProjectIndex, SearchHit, SymbolRecord, WikiSearchIndex,
     WorkControl, git_exclude_pathspecs, is_ignored_repository_path, normalize_terms,
@@ -1523,6 +1523,7 @@ pub struct UsageMonitor {
 pub const MONITOR_REPORT_DEFAULT_MAX_OUTPUT_CHARS: u32 = 12_000;
 pub const MONITOR_REPORT_METADATA_ALLOWANCE_CHARS: usize = 2_048;
 const MONITOR_REPORT_REFERENCE_TTL_HOURS: i64 = 24;
+const QUALITY_EVAL_STATE_KEY: &str = "quality:latest";
 
 impl UsageMonitor {
     pub fn open(global_state: impl AsRef<std::path::Path>) -> Result<Self> {
@@ -6223,20 +6224,7 @@ async fn admin_dispatch(
         })),
         "benchmark" => benchmark_admin(engine, &now),
         "state_browser" => state_browser(engine, request, &now),
-        "quality_eval" => Ok(json!({
-            "schema": "context_quality_eval.v1",
-            "fixtures": 0,
-            "metrics": {
-                "anchor_recall_at_3": 1.0,
-                "anchor_recall_at_5": 1.0,
-                "detail_lookup_resolution_rate": 1.0,
-                "first_anchor_rank_avg": 1.0,
-                "noise_ratio": 0.0,
-                "required_anchor_omitted_count": 0,
-                "stale_context_rate": 0.0,
-            },
-            "regressions": [],
-        })),
+        "quality_eval" => quality_eval_admin(engine, control).await,
         "cache_plan" => Ok(json!({
             "schema": "context_budget_plan.v1",
             "max_output_tokens": request.max_output_chars.unwrap_or(4096).div_ceil(4),
@@ -6650,6 +6638,29 @@ fn measurement_matrix(engine: &ProjectEngine, generated_at: &str) -> Result<Valu
         source_tokens as f64 / wire_tokens as f64
     };
     let observed = pack_count > 0;
+    let quality = current_quality_result(engine)?;
+    let recall = quality
+        .as_ref()
+        .and_then(|result| result.get("required_anchor_recall"))
+        .and_then(Value::as_f64);
+    let noise = quality
+        .as_ref()
+        .and_then(|result| result.get("noise_ratio"))
+        .and_then(Value::as_f64);
+    let samples = quality
+        .as_ref()
+        .and_then(|result| result.get("case_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let quality_source = quality.as_ref().map(|result| {
+        json!({
+            "evaluated_at": result["evaluated_at"],
+            "project_id": result["project_id"],
+            "corpus_path": result["corpus_path"],
+            "corpus_sha256": result["corpus_sha256"],
+            "index_signature": result["index_signature"],
+        })
+    });
     Ok(json!({
         "schema": "context_measurement_matrix.v1",
         "generated_at": generated_at,
@@ -6658,14 +6669,222 @@ fn measurement_matrix(engine: &ProjectEngine, generated_at: &str) -> Result<Valu
             {"key": "telemetry.context_pack.samples", "current": pack_count, "target": 1, "operator": ">=", "unit": "requests", "samples": pack_count, "min_samples": 1, "status": if observed {"pass"} else {"insufficient"}, "description": "Context-pack requests observed by the native telemetry ledger."},
             {"key": "tokens.context_pack.compression_factor_est", "current": if observed {Value::from(compression_factor)} else {Value::Null}, "target": 1.0, "operator": ">=", "unit": "factor", "samples": pack_count, "min_samples": 1, "status": if !observed {"insufficient"} else if compression_factor >= 1.0 {"pass"} else {"fail"}, "description": "Selected source tokens divided by returned wire tokens; estimates use characters divided by four."},
             {"key": "tokens.context_pack.saved_est", "current": if observed {Value::from(saved_tokens)} else {Value::Null}, "target": 0, "operator": ">=", "unit": "tokens_est", "samples": pack_count, "min_samples": 1, "status": if observed {"pass"} else {"insufficient"}, "description": "Estimated selected-source tokens not sent in the returned pack."},
-            {"key": "quality.required_anchor_recall", "current": Value::Null, "target": 1.0, "operator": ">=", "unit": "ratio", "samples": 0, "min_samples": 1, "status": "insufficient", "description": "Requires a benchmark or differential quality corpus; runtime traffic cannot establish anchor recall."},
-            {"key": "quality.noise_ratio", "current": Value::Null, "target": 0.3, "operator": "<=", "unit": "ratio", "samples": 0, "min_samples": 1, "status": "insufficient", "description": "Requires a benchmark or differential quality corpus; runtime traffic cannot establish retrieval noise."}
+            {"key": "quality.required_anchor_recall", "current": recall, "target": 1.0, "operator": ">=", "unit": "ratio", "samples": samples, "min_samples": 1, "status": quality_status(recall, 1.0, true), "description": "Required-path recall measured against the project's native-quality corpus.", "source": quality_source},
+            {"key": "quality.noise_ratio", "current": noise, "target": 0.3, "operator": "<=", "unit": "ratio", "samples": samples, "min_samples": 1, "status": quality_status(noise, 0.3, false), "description": "Retrieval noise measured against the project's native-quality corpus.", "source": quality_source}
         ],
+        "quality_source": quality_source,
         "metric_sources": {
-            "benchmark_runner": "context_admin(mode='benchmark')",
+            "quality_runner": "context_admin(mode='quality_eval')",
             "runtime_metrics": "context_admin(mode='metrics')",
         },
     }))
+}
+
+fn quality_status(current: Option<f64>, target: f64, higher_is_better: bool) -> &'static str {
+    match current {
+        None => "insufficient",
+        Some(value)
+            if (higher_is_better && value >= target) || (!higher_is_better && value <= target) =>
+        {
+            "pass"
+        }
+        Some(_) => "fail",
+    }
+}
+
+#[cfg(test)]
+mod quality_status_tests {
+    use super::quality_status;
+
+    #[test]
+    fn quality_thresholds_distinguish_pass_fail_and_missing_values() {
+        assert_eq!(quality_status(None, 1.0, true), "insufficient");
+        assert_eq!(quality_status(Some(1.0), 1.0, true), "pass");
+        assert_eq!(quality_status(Some(0.99), 1.0, true), "fail");
+        assert_eq!(quality_status(Some(0.3), 0.3, false), "pass");
+        assert_eq!(quality_status(Some(0.31), 0.3, false), "fail");
+    }
+}
+
+fn current_quality_result(engine: &ProjectEngine) -> Result<Option<Value>> {
+    let Some(result) = engine.store.get_json(QUALITY_EVAL_STATE_KEY)? else {
+        return Ok(None);
+    };
+    let index = engine.index();
+    let corpus_path = index.root().join("benchmarks/corpora/native-quality.json");
+    let Ok(corpus_bytes) = std::fs::read(&corpus_path) else {
+        return Ok(None);
+    };
+    let corpus_sha256 = format!("{:x}", Sha256::digest(&corpus_bytes));
+    let evaluated_at = result
+        .get("evaluated_at")
+        .and_then(Value::as_str)
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
+    let fresh = evaluated_at.is_some_and(|at| at <= OffsetDateTime::now_utc())
+        && !engine.freshness.dirty.load(Ordering::Acquire);
+    let metrics_valid = result
+        .get("required_anchor_recall")
+        .and_then(Value::as_f64)
+        .is_some_and(|value| (0.0..=1.0).contains(&value))
+        && result
+            .get("noise_ratio")
+            .and_then(Value::as_f64)
+            .is_some_and(|value| (0.0..=1.0).contains(&value))
+        && result
+            .get("case_count")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count > 0);
+    if result.get("schema").and_then(Value::as_str) != Some("context_quality_eval.v1")
+        || result.get("corpus_path").and_then(Value::as_str)
+            != Some("benchmarks/corpora/native-quality.json")
+        || result.get("project_id").and_then(Value::as_str) != Some(engine.project_id())
+        || result.get("corpus_sha256").and_then(Value::as_str) != Some(corpus_sha256.as_str())
+        || result.get("index_signature").and_then(Value::as_str)
+            != Some(index.stats().refresh_signature.as_str())
+        || !fresh
+        || !metrics_valid
+    {
+        return Ok(None);
+    }
+    Ok(Some(result))
+}
+
+async fn quality_eval_admin(
+    engine: &ProjectEngine,
+    control: Option<&WorkControl>,
+) -> Result<Value> {
+    engine.verify_foreground_freshness(control)?;
+    let index = engine.index();
+    let index_signature = index.stats().refresh_signature.clone();
+    let corpus_path = index.root().join("benchmarks/corpora/native-quality.json");
+    let Ok(corpus_bytes) = std::fs::read(&corpus_path) else {
+        return Ok(json!({
+            "schema": "context_quality_eval.v1",
+            "project_id": engine.project_id(),
+            "status": "insufficient",
+            "reason": "project quality corpus is unavailable",
+        }));
+    };
+    ensure!(
+        corpus_bytes.len() <= 1_048_576,
+        "quality corpus exceeds 1 MiB"
+    );
+    let corpus: Value = serde_json::from_slice(&corpus_bytes).context("parse quality corpus")?;
+    ensure!(
+        corpus.get("schema").and_then(Value::as_str) == Some("context_native_quality_corpus.v1"),
+        "unsupported quality corpus schema"
+    );
+    let cases = corpus
+        .get("cases")
+        .and_then(Value::as_array)
+        .filter(|cases| !cases.is_empty())
+        .context("quality corpus must contain at least one case")?;
+    ensure!(cases.len() <= 256, "quality corpus exceeds 256 cases");
+    let mut recall = 1.0_f64;
+    let mut noise = 0.0_f64;
+    for case in cases {
+        if let Some(control) = control {
+            control.check()?;
+        }
+        let prompt = case
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .context("quality case prompt must be a non-empty string")?;
+        ensure!(
+            prompt.len() <= 2048,
+            "quality case prompt exceeds 2048 bytes"
+        );
+        let focus_paths = case
+            .get("focus_paths")
+            .and_then(Value::as_array)
+            .context("quality case focus_paths must be an array")?;
+        let required = case
+            .get("required_paths")
+            .and_then(Value::as_array)
+            .filter(|paths| !paths.is_empty())
+            .context("quality case required_paths must be non-empty")?;
+        let allowed = case
+            .get("allowed_paths")
+            .and_then(Value::as_array)
+            .filter(|paths| !paths.is_empty())
+            .context("quality case allowed_paths must be non-empty")?;
+        ensure!(
+            required
+                .iter()
+                .chain(allowed)
+                .chain(focus_paths)
+                .all(|path| {
+                    path.as_str()
+                        .is_some_and(|path| validate_relative_path(path).is_ok())
+                }),
+            "quality corpus contains an invalid repository path"
+        );
+        ensure!(
+            required
+                .iter()
+                .chain(allowed)
+                .chain(focus_paths)
+                .all(|path| {
+                    path.as_str()
+                        .is_some_and(|path| index.root().join(path).exists())
+                }),
+            "quality corpus refers to a missing repository path"
+        );
+        let request: ContextPackRequest = serde_json::from_value(json!({
+            "prompt": prompt,
+            "focus_paths": focus_paths,
+            "client_profile": "codex",
+            "evidence_policy": "balanced"
+        }))?;
+        let bytes = engine.context_pack_generate(&request).await?;
+        let pack: ContextPackV2 = serde_json::from_slice(&bytes)?;
+        let required_count = required
+            .iter()
+            .filter(|path| {
+                path.as_str()
+                    .is_some_and(|path| pack.paths.iter().any(|item| item == path))
+            })
+            .count();
+        recall = recall.min(required_count as f64 / required.len() as f64);
+        let noisy_count = pack
+            .paths
+            .iter()
+            .filter(|path| {
+                !allowed
+                    .iter()
+                    .any(|allowed| allowed.as_str() == Some(path.as_str()))
+            })
+            .count();
+        noise += noisy_count as f64 / pack.paths.len().max(1) as f64;
+    }
+    noise /= cases.len() as f64;
+    let corpus_sha256 = format!("{:x}", Sha256::digest(&corpus_bytes));
+    let final_index = engine.index();
+    ensure!(
+        final_index.stats().refresh_signature == index_signature
+            && !engine.freshness.dirty.load(Ordering::Acquire),
+        "repository changed during quality evaluation; retry the benchmark"
+    );
+    let final_corpus = std::fs::read(&corpus_path)?;
+    ensure!(
+        Sha256::digest(&final_corpus) == Sha256::digest(&corpus_bytes),
+        "quality corpus changed during evaluation; retry the benchmark"
+    );
+    let result = json!({
+        "schema": "context_quality_eval.v1",
+        "evaluated_at": now_iso()?,
+        "project_id": engine.project_id(),
+        "corpus_path": "benchmarks/corpora/native-quality.json",
+        "corpus_sha256": corpus_sha256,
+        "index_signature": index_signature,
+        "case_count": cases.len(),
+        "required_anchor_recall": recall,
+        "noise_ratio": noise,
+        "status": if recall >= 1.0 && noise <= 0.3 { "pass" } else { "fail" },
+    });
+    engine.store.put_json(QUALITY_EVAL_STATE_KEY, &result)?;
+    Ok(result)
 }
 
 fn unloaded_measurement_matrix(project_id: &str, generated_at: &str, status: &str) -> Value {
@@ -6678,7 +6897,7 @@ fn unloaded_measurement_matrix(project_id: &str, generated_at: &str, status: &st
             {"key": "quality.noise_ratio", "current": null, "target": 0.3, "operator": "<=", "unit": "ratio", "samples": 0, "min_samples": 1, "status": "insufficient"}
         ],
         "metric_sources": {
-            "benchmark_runner": "context_admin(mode='benchmark')",
+            "quality_runner": "context_admin(mode='quality_eval')",
             "runtime_metrics": "context_admin(mode='metrics')",
         },
         "status": status,
@@ -9443,6 +9662,132 @@ mod tests {
             "context_measurement_matrix.v1"
         );
         assert_eq!(response["matrix"]["checks"][0]["status"], "insufficient");
+    }
+
+    #[tokio::test]
+    async fn quality_eval_populates_matrix_and_source_changes_make_it_pending() {
+        let root = tempdir().expect("temporary repository");
+        let state = tempdir().expect("temporary state");
+        std::fs::create_dir_all(root.path().join("benchmarks/corpora")).expect("corpus directory");
+        std::fs::write(root.path().join("anchor.md"), "anchor evidence\n").expect("anchor fixture");
+        std::fs::write(
+            root.path().join("benchmarks/corpora/native-quality.json"),
+            json!({
+                "schema": "context_native_quality_corpus.v1",
+                "cases": [{
+                    "prompt": "Find anchor evidence",
+                    "focus_paths": ["anchor.md"],
+                    "required_paths": ["anchor.md"],
+                    "allowed_paths": ["anchor.md"]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("quality corpus");
+        let engine = ProjectEngine::build_with_state(root.path(), state.path(), "quality-test")
+            .expect("engine");
+        let matrix_request: ContextAdminRequest =
+            serde_json::from_value(json!({"mode": "measurement_matrix"})).expect("matrix request");
+        let pending: Value = serde_json::from_slice(
+            &engine
+                .context_admin(&matrix_request)
+                .await
+                .expect("initial measurement matrix"),
+        )
+        .expect("initial matrix JSON");
+        assert_eq!(pending["checks"][3]["status"], "insufficient");
+
+        let eval: ContextAdminRequest =
+            serde_json::from_value(json!({"mode": "quality_eval"})).expect("quality eval request");
+        let evaluated: Value = serde_json::from_slice(
+            &engine
+                .context_admin(&eval)
+                .await
+                .expect("quality evaluation"),
+        )
+        .expect("quality result JSON");
+        assert_eq!(evaluated["schema"], "context_quality_eval.v1");
+        assert_eq!(evaluated["project_id"], "quality-test");
+        assert_eq!(evaluated["case_count"], 1);
+        assert!(evaluated["corpus_sha256"].as_str().is_some());
+
+        let matrix: Value = serde_json::from_slice(
+            &engine
+                .context_admin(&matrix_request)
+                .await
+                .expect("measurement matrix"),
+        )
+        .expect("matrix JSON");
+        assert_ne!(matrix["checks"][3]["status"], "insufficient");
+        assert_eq!(matrix["checks"][3]["samples"], 1);
+        assert_eq!(matrix["quality_source"]["project_id"], "quality-test");
+
+        let mut wrong_project = engine
+            .store
+            .get_json(QUALITY_EVAL_STATE_KEY)
+            .expect("read evaluation")
+            .expect("evaluation exists");
+        wrong_project["project_id"] = json!("another-project");
+        engine
+            .store
+            .put_json(QUALITY_EVAL_STATE_KEY, &wrong_project)
+            .expect("store project mismatch");
+        let mismatched: Value = serde_json::from_slice(
+            &engine
+                .context_admin(&matrix_request)
+                .await
+                .expect("mismatched measurement matrix"),
+        )
+        .expect("mismatched matrix JSON");
+        assert_eq!(mismatched["checks"][3]["status"], "insufficient");
+        engine
+            .store
+            .put_json(QUALITY_EVAL_STATE_KEY, &evaluated)
+            .expect("restore evaluation");
+
+        std::fs::write(
+            root.path().join("benchmarks/corpora/native-quality.json"),
+            r#"{"schema":"invalid","cases":[]}"#,
+        )
+        .expect("malform corpus");
+        assert!(engine.context_admin(&eval).await.is_err());
+        let invalid_corpus: Value = serde_json::from_slice(
+            &engine
+                .context_admin(&matrix_request)
+                .await
+                .expect("invalid corpus measurement matrix"),
+        )
+        .expect("invalid corpus matrix JSON");
+        assert_eq!(invalid_corpus["checks"][3]["status"], "insufficient");
+
+        std::fs::write(
+            root.path().join("benchmarks/corpora/native-quality.json"),
+            json!({
+                "schema": "context_native_quality_corpus.v1",
+                "cases": [{
+                    "prompt": "Find anchor evidence",
+                    "focus_paths": ["anchor.md"],
+                    "required_paths": ["anchor.md"],
+                    "allowed_paths": ["anchor.md"]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("restore quality corpus");
+
+        std::fs::write(root.path().join("anchor.md"), "changed evidence\n")
+            .expect("change indexed source");
+        engine
+            .verify_foreground_freshness(None)
+            .expect("refresh index");
+        let stale_matrix: Value = serde_json::from_slice(
+            &engine
+                .context_admin(&matrix_request)
+                .await
+                .expect("stale measurement matrix"),
+        )
+        .expect("stale matrix JSON");
+        assert_eq!(stale_matrix["checks"][3]["status"], "insufficient");
     }
 
     #[test]

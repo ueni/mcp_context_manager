@@ -1094,6 +1094,26 @@ def render_project_detail(
                 ),
             ]
         )
+    quality_source = (snapshot.matrix or {}).get("quality_source")
+    if isinstance(quality_source, dict):
+        corpus_path = quality_source.get("corpus_path")
+        evaluated_at = quality_source.get("evaluated_at")
+        if isinstance(corpus_path, str) and isinstance(evaluated_at, str):
+            corpus_digest = quality_source.get("corpus_sha256")
+            index_signature = quality_source.get("index_signature")
+            corpus_digest = (
+                corpus_digest[:12] if isinstance(corpus_digest, str) else "unknown"
+            )
+            index_signature = (
+                index_signature[:16] if isinstance(index_signature, str) else "unknown"
+            )
+            lines.extend(
+                [
+                    "",
+                    f"quality benchmark: {corpus_path} / evaluated {evaluated_at} / "
+                    f"corpus {corpus_digest} / index {index_signature}",
+                ]
+            )
     lines.append(
         _controls(
             state.refresh_interval,
@@ -1816,7 +1836,9 @@ def render_state_entry_view(
         value_type = (
             "dict"
             if isinstance(value, dict)
-            else "list" if isinstance(value, list) else "scalar"
+            else "list"
+            if isinstance(value, list)
+            else "scalar"
         )
     size_chars = entry.get("size_chars")
     if size_chars is None and "value" in entry:
@@ -2150,7 +2172,9 @@ def _mcp_status_line(state: MonitorState, color: bool) -> str:
     detailed = (
         "unknown"
         if state.usage_enabled is None
-        else "on" if state.usage_enabled else "off"
+        else "on"
+        if state.usage_enabled
+        else "off"
     )
     parts = [f"detailed={detailed}"]
     if state.mcp_error:
@@ -2692,7 +2716,7 @@ def _combined_cache_stats(metrics: dict[str, Any]) -> tuple[int, int, float]:
 
 def _combined_cache_summary(metrics: dict[str, Any]) -> str:
     hits, misses, ratio = _combined_cache_stats(metrics)
-    return f"{fmt_int(hits)} hits / {fmt_int(misses)} misses " f"({ratio * 100:.1f}%)"
+    return f"{fmt_int(hits)} hits / {fmt_int(misses)} misses ({ratio * 100:.1f}%)"
 
 
 def _index_file_cache_summary(cache: dict[str, Any]) -> str:

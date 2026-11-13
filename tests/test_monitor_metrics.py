@@ -1211,6 +1211,33 @@ class MonitorNativeMetricsRenderingTests(unittest.TestCase):
         self.assertNotIn("characters divided by four", rendered)
         self.assertNotIn("runtime traffic cannot establish", rendered)
 
+    def test_detail_shows_quality_benchmark_provenance(self) -> None:
+        matrix = quality_matrix()
+        matrix["quality_source"] = {
+            "corpus_path": "benchmarks/corpora/native-quality.json",
+            "evaluated_at": "2026-11-12T18:00:00Z",
+            "corpus_sha256": "0123456789abcdef",
+            "index_signature": "files:0123456789abcdef0123456789",
+        }
+        snapshot = monitor_metrics.ProjectSnapshot(
+            target=self.snapshot.target,
+            metrics=self.snapshot.metrics,
+            matrix=matrix,
+        )
+
+        rendered = monitor_metrics.render_project_detail(
+            snapshot,
+            "http://localhost:8000/mcp",
+            color=False,
+            width=160,
+            state=monitor_metrics.MonitorState(),
+        )
+
+        self.assertIn(
+            "quality benchmark: benchmarks/corpora/native-quality.json / evaluated 2026-11-12T18:00:00Z / corpus 0123456789ab / index files:0123456789",
+            rendered,
+        )
+
     def test_unloaded_quality_checks_are_pending_not_false_passes(self) -> None:
         matrix = quality_matrix(status="insufficient", current=None)
 
