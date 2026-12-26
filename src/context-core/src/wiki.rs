@@ -1623,8 +1623,21 @@ mod tests {
         project
             .freshness
             .set_activity_age_for_test(PROJECT_DORMANT_MS);
+        // Claim the refresh flag only after any startup publication has
+        // finished. An unconditional store can race with a running worker.
+        let idle_deadline = Instant::now() + StdDuration::from_secs(2);
+        while project
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            assert!(
+                Instant::now() < idle_deadline,
+                "startup refresh did not finish"
+            );
+            thread::sleep(StdDuration::from_millis(5));
+        }
         project.refresh_pending.store(true, Ordering::Release);
-        project.refreshing.store(true, Ordering::Release);
         let attempts_before = project
             .freshness
             .wiki_publication_attempted

@@ -10,6 +10,7 @@ import os
 import socket
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -106,8 +107,15 @@ def exercise_sessionless(
     assert_summary_resource(summary)
     assert_cache_hints(summary, private=True)
 
-    call(continuation_pack_message(8))
-    assert_continuation_reused(call(continuation_pack_message(9)))
+    memory_session = f"smoke-sessionless-{uuid.uuid4().hex}"
+    first = tool_json(call(continuation_pack_message(8, memory_session)))
+    assert first["reuse"]["source"] == "continuation"
+    assert first["reuse"]["status"] == "missing"
+    assert first["reuse"]["delta_applied"] is False
+    assert first["evidence"]
+    second = call(continuation_pack_message(9, memory_session))
+    assert_continuation_reused(second)
+    assert tool_json(second)["id"] == first["id"]
 
     unsupported = sessionless_message(request(10, "tools/list"))
     unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2099-01-01"
@@ -185,9 +193,11 @@ def pack_message(request_id: int) -> dict[str, Any]:
     )
 
 
-def continuation_pack_message(request_id: int) -> dict[str, Any]:
+def continuation_pack_message(
+    request_id: int, memory_session: str = "smoke-iterative-v1"
+) -> dict[str, Any]:
     message = pack_message(request_id)
-    message["params"]["arguments"]["memory_session"] = "smoke-iterative-v1"
+    message["params"]["arguments"]["memory_session"] = memory_session
     return message
 
 
