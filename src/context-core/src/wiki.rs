@@ -612,7 +612,7 @@ impl WikiHub {
                         continue;
                     }
                     worker_flag.store(false, Ordering::Release);
-                    if !pending_flag.swap(false, Ordering::AcqRel)
+                    if !pending_flag.load(Ordering::Acquire)
                         || worker_flag
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_err()
@@ -1683,7 +1683,12 @@ mod tests {
                 .freshness
                 .wiki_publication_attempted
                 .load(Ordering::Acquire)
-                > attempts_before
+                > attempts_before,
+            "refreshing={}, pending={}, activity={}, ingest_status={:?}",
+            project.refreshing.load(Ordering::Acquire),
+            project.refresh_pending.load(Ordering::Acquire),
+            project.freshness.activity_state(),
+            project.store.get_json("wiki:ingest_status"),
         );
         assert!(Instant::now() < wake_deadline);
         drop(engine);
