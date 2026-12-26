@@ -230,6 +230,14 @@ class PendingMcpOperation:
     future: Future[Any]
 
 
+class RejectMcpRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise RuntimeError(f"MCP endpoint redirect refused (HTTP {code})")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 class McpHttpClient:
     def __init__(
         self,
@@ -243,6 +251,7 @@ class McpHttpClient:
         self.initialized = False
         self._request_id = 0
         self._lock = RLock()
+        self.opener = urllib.request.build_opener(RejectMcpRedirect())
 
     def initialize(self) -> None:
         with self._lock:
@@ -333,7 +342,7 @@ class McpHttpClient:
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(
+            with self.opener.open(
                 request, timeout=self.timeout if timeout is None else timeout
             ) as response:
                 response_session = response.headers.get(

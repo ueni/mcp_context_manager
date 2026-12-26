@@ -632,14 +632,15 @@ async fn validate_http_request(
     }) {
         return rest_error(StatusCode::FORBIDDEN, "Host is not allowed");
     }
-    if let Some(origin) = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        && !security
-            .allowed_origins
-            .iter()
-            .any(|allowed| allowed == origin)
+    let mut origins = request.headers().get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next()
+        && (origins.next().is_some()
+            || !origin.to_str().is_ok_and(|origin| {
+                security
+                    .allowed_origins
+                    .iter()
+                    .any(|allowed| allowed == origin)
+            }))
     {
         return rest_error(StatusCode::FORBIDDEN, "Origin is not allowed");
     }

@@ -750,19 +750,18 @@ impl ProjectIndex {
             fingerprints.remove(path);
             files.remove(path);
             let absolute = self.root.join(path);
-            match fs::symlink_metadata(&absolute) {
-                Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_dir() => {
+            match repository_path_metadata(&self.root, path)? {
+                Some(metadata) if metadata.is_dir() => {
                     bail!("incremental refresh encountered an unsafe path")
                 }
-                Ok(_) => {
+                Some(_) => {
                     if let Some(text) = read_text(&absolute)? {
                         files.insert(path.clone(), text.clone());
                         fingerprints.insert(path.clone(), fingerprint(&text));
                         chunks.extend(chunks_for_file(path, &absolute, &text)?);
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                None => {}
             }
         }
         chunks.sort_by(chunk_order);
@@ -894,11 +893,8 @@ impl ProjectIndex {
     ) -> Result<Vec<TreeEntry>> {
         let path = validate_relative_path(raw_path)?;
         let base = self.root.join(&path);
-        let metadata =
-            fs::symlink_metadata(&base).with_context(|| format!("path does not exist: {path}"))?;
-        if metadata.file_type().is_symlink() {
-            bail!("symlink paths are not allowed: {path}");
-        }
+        let metadata = repository_path_metadata(&self.root, &path)?
+            .with_context(|| format!("path does not exist: {path}"))?;
         if !metadata.is_dir() {
             bail!("tree path is not a directory: {path}");
         }
@@ -1417,6 +1413,26 @@ pub fn validate_relative_path(raw: &str) -> Result<String> {
     } else {
         Ok(normalized)
     }
+}
+
+/// Stat a repository-relative path without traversing symlink components.
+/// Missing paths return `None` so callers can handle deletions.
+pub fn repository_path_metadata(root: &Path, path: &str) -> Result<Option<fs::Metadata>> {
+    let path = validate_relative_path(path)?;
+    let mut current = root.to_path_buf();
+    let mut metadata = fs::symlink_metadata(root)?;
+    for component in Path::new(&path).components() {
+        current.push(component);
+        metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            bail!("symlink paths are not allowed: {path}");
+        }
+    }
+    Ok(Some(metadata))
 }
 
 struct ScannedRepository {
