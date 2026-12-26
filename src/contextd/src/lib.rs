@@ -33,8 +33,8 @@ use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
         Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
-        ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents,
-        ResourceTemplate, ServerCapabilities, ServerInfo,
+        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+        ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool, tool_handler, tool_router,
@@ -289,8 +289,8 @@ fn is_read_only_admin_mode(mode: &str) -> bool {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ContextServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
@@ -332,14 +332,11 @@ impl ServerHandler for ContextServer {
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         let text = self
             .read_resource_text(&request.uri)
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
-        Ok(ReadResourceResult::new(vec![ResourceContents::text(
-            text,
-            request.uri,
-        )]))
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(text, request.uri)]).into())
     }
 }
 
@@ -1089,6 +1086,13 @@ mod tests {
             assert_eq!(body["message"], mcp_error);
         }
 
+        // Complete initial wiki ingestion before comparing the two transport responses.
+        let engine = registry.default_engine().expect("constructed engine");
+        let refresh: ContextAdminRequest =
+            serde_json::from_value(json!({"mode": "wiki", "action": "refresh"}))
+                .expect("wiki refresh request");
+        engine.context_admin(&refresh).await.expect("wiki refresh");
+
         let prompt = "Review prompt validation";
         let request: ContextPackRequest =
             serde_json::from_value(json!({"prompt": prompt})).expect("valid MCP request");
@@ -1549,6 +1553,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_root, _state, registry) =
             bounded_fixture_registry(10, Duration::from_secs(5), Duration::from_millis(100), 1);
+        registry.default_engine().expect("prebuilt engine");
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let hook_entered = Arc::clone(&entered);
@@ -1602,6 +1607,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_root, _state, registry) =
             bounded_fixture_registry(20, Duration::from_secs(2), Duration::from_secs(1), 1);
+        registry.default_engine().expect("prebuilt engine");
         let entered = Arc::new(AtomicBool::new(false));
         let hook_entered = Arc::clone(&entered);
         registry.set_blocking_hook(Arc::new(move |control| {
