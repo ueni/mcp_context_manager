@@ -1429,7 +1429,7 @@ mod tests {
         assert_eq!(pack["paths"], json!(["source-0.rs"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn legacy_mcp_sessions_expire_after_idle_timeout() {
         assert_eq!(MCP_SESSION_IDLE_TIMEOUT, Duration::from_secs(30 * 60));
         let (_root, _state, registry) =
@@ -1463,6 +1463,22 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK);
             let session_id: SessionId = session.to_owned().into();
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(
+                sessions
+                    .has_session(&session_id)
+                    .await
+                    .expect("session lookup before timeout")
+            );
+            let (status, _, _) = test_mcp_post(
+                service.clone(),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+                version,
+                Some(session),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let idle_since = tokio::time::Instant::now();
             tokio::time::timeout(Duration::from_secs(3), async {
                 while sessions
                     .has_session(&session_id)
@@ -1474,9 +1490,10 @@ mod tests {
             })
             .await
             .expect("idle session expires");
+            assert!(idle_since.elapsed() >= Duration::from_millis(300));
             let (status, _, _) = test_mcp_post(
                 service.clone(),
-                json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
                 version,
                 Some(session),
             )

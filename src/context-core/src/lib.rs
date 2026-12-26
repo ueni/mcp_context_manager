@@ -11533,10 +11533,36 @@ mod tests {
         }
         let modified_epoch = freshness.event_epoch.load(Ordering::Acquire);
         assert!(modified_epoch > starting_epoch);
-        let ignored_epoch = modified_epoch;
+        // A poll can see the truncate and write of fs::write separately.
+        // Observe two completed post-write scans before taking the idle baseline.
+        // The scan count advances before the event is recorded, so wait for three.
+        let wait_for_polls = || {
+            let target = freshness.metadata_scan_count.load(Ordering::Acquire) + 3;
+            let deadline = Instant::now() + StdDuration::from_secs(1);
+            while freshness.metadata_scan_count.load(Ordering::Acquire) < target
+                && Instant::now() < deadline
+            {
+                thread::sleep(StdDuration::from_millis(1));
+            }
+            assert!(freshness.metadata_scan_count.load(Ordering::Acquire) >= target);
+        };
+        wait_for_polls();
+        {
+            let mut journal = freshness.changed_paths.lock().expect("modified journal");
+            assert_eq!(*journal, BTreeSet::from(["lib.rs".to_owned()]));
+            journal.clear();
+        }
+        let ignored_epoch = freshness.event_epoch.load(Ordering::Acquire);
         fs::write(&ignored, "fn generated_changed() {}\n").expect("ignored churn");
-        thread::sleep(StdDuration::from_millis(50));
+        wait_for_polls();
         assert_eq!(freshness.event_epoch.load(Ordering::Acquire), ignored_epoch);
+        assert!(
+            freshness
+                .changed_paths
+                .lock()
+                .expect("ignored journal")
+                .is_empty()
+        );
 
         fs::remove_file(&source).expect("source deletion");
         fs::write(&added, "fn added() {}\n").expect("source addition");
@@ -11670,6 +11696,29 @@ mod tests {
         assert!(freshness.event_epoch.load(Ordering::Acquire) > before_atomic_rename);
         assert!(!freshness.journal_overflow.load(Ordering::Acquire));
 
+        // A root event following a topology change drains earlier native
+        // directory events before we require subsequent edits by path.
+        let wait_for_root_barrier = |name: &str| {
+            fs::write(fixture.path().join(name), "fn barrier() {}\n").expect("root barrier write");
+            let deadline = Instant::now() + StdDuration::from_secs(1);
+            while !freshness
+                .changed_paths
+                .lock()
+                .expect("barrier journal")
+                .contains(name)
+                && Instant::now() < deadline
+            {
+                thread::sleep(StdDuration::from_millis(10));
+            }
+            assert!(
+                freshness
+                    .changed_paths
+                    .lock()
+                    .expect("barrier journal")
+                    .contains(name)
+            );
+        };
+
         let deep_file = fixture.path().join("added/deep/source.rs");
         let before_create = freshness.event_epoch.load(Ordering::Acquire);
         fs::create_dir_all(deep_file.parent().expect("deep source parent"))
@@ -11695,6 +11744,7 @@ mod tests {
                 .any(|path| path == "added" || path == "added/deep")
         );
 
+        wait_for_root_barrier("created-barrier.rs");
         let before_nested_edit = freshness.event_epoch.load(Ordering::Acquire);
         freshness
             .changed_paths
@@ -11743,6 +11793,7 @@ mod tests {
                 .expect("rename journal")
                 .contains("renamed")
         );
+        wait_for_root_barrier("renamed-barrier.rs");
         let before_renamed_edit = freshness.event_epoch.load(Ordering::Acquire);
         freshness
             .changed_paths
@@ -11814,21 +11865,37 @@ mod tests {
                 .iter()
                 .any(|path| path == "renamed" || path == "renamed/deep")
         );
-        let before_recreated_edit = freshness.event_epoch.load(Ordering::Acquire);
-        freshness
+        {
+            let mut journal = freshness
+                .changed_paths
+                .lock()
+                .expect("clear recreated journal");
+            journal.clear();
+            freshness.journal_overflow.store(false, Ordering::Release);
+        }
+        fs::write(&renamed_file, "fn recreated_tree_edit() {}\n").expect("recreated tree edit");
+        // A late remove event can temporarily unwatch the recreated tree.
+        // Drain it before checking for a path or a full-refresh signal.
+        wait_for_root_barrier("recreated-barrier.rs");
+        {
+            let mut journal = freshness.changed_paths.lock().expect("recreated journal");
+            assert!(
+                journal.contains("renamed/deep/source.rs")
+                    || freshness.journal_overflow.load(Ordering::Acquire)
+            );
+            journal.clear();
+        }
+
+        // The recreated directory must remain watched after reconciliation.
+        fs::write(&renamed_file, "fn later_recreated_tree_edit() {}\n")
+            .expect("later recreated tree edit");
+        let recreated_edit_deadline = Instant::now() + StdDuration::from_secs(1);
+        while !freshness
             .changed_paths
             .lock()
-            .expect("clear recreated journal")
-            .clear();
-        fs::write(&renamed_file, "fn recreated_tree_edit() {}\n").expect("recreated tree edit");
-        let recreated_edit_deadline = Instant::now() + StdDuration::from_secs(1);
-        while Instant::now() < recreated_edit_deadline
-            && (freshness.event_epoch.load(Ordering::Acquire) == before_recreated_edit
-                || !freshness
-                    .changed_paths
-                    .lock()
-                    .expect("recreated journal")
-                    .contains("renamed/deep/source.rs"))
+            .expect("later recreated journal")
+            .contains("renamed/deep/source.rs")
+            && Instant::now() < recreated_edit_deadline
         {
             thread::sleep(StdDuration::from_millis(10));
         }
@@ -11836,7 +11903,7 @@ mod tests {
             freshness
                 .changed_paths
                 .lock()
-                .expect("recreated journal")
+                .expect("later recreated journal")
                 .contains("renamed/deep/source.rs")
         );
 
