@@ -11,9 +11,12 @@ import socket
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 PROTOCOL_VERSION = "2025-03-26"
+SESSIONLESS_VERSION = "2026-07-28"
+LEGACY_VERSIONS = ("2025-03-26", "2025-06-18", "2025-11-25")
+SUPPORTED_VERSIONS = {"2024-11-05", *LEGACY_VERSIONS, SESSIONLESS_VERSION}
 COLD_MCP_RESPONSE_TIMEOUT_SECONDS = float(
     os.environ.get("MCP_SMOKE_COLD_RESPONSE_TIMEOUT_SECONDS", "30")
 )
@@ -42,6 +45,80 @@ def initialize_message(protocol_version: str = PROTOCOL_VERSION) -> dict[str, An
             "clientInfo": {"name": "native-milestone-zero", "version": "1.0"},
         },
     )
+
+
+def sessionless_message(message: dict[str, Any]) -> dict[str, Any]:
+    message.setdefault("params", {})["_meta"] = {
+        "io.modelcontextprotocol/protocolVersion": SESSIONLESS_VERSION,
+        "io.modelcontextprotocol/clientInfo": {"name": "native-smoke", "version": "1.0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    return message
+
+
+def assert_cache_hints(response: dict[str, Any], *, private: bool = False) -> None:
+    result = response["result"]
+    assert isinstance(result["ttlMs"], int) and result["ttlMs"] >= 0
+    assert result["cacheScope"] in {"public", "private"}
+    if private:
+        assert result["cacheScope"] == "private"
+
+
+def tool_schemas(response: dict[str, Any]) -> dict[str, Any]:
+    return {tool["name"]: tool["inputSchema"] for tool in response["result"]["tools"]}
+
+
+def exercise_sessionless(
+    exchange: Callable[[dict[str, Any], int], dict[str, Any]],
+    legacy_schemas: dict[str, Any],
+) -> None:
+    def call(message: dict[str, Any], status: int = 200) -> dict[str, Any]:
+        response = exchange(sessionless_message(message), status)
+        assert response["id"] == message["id"]
+        return response
+
+    discovery = call(request(1, "server/discover"))
+    assert set(discovery["result"]["supportedVersions"]) == SUPPORTED_VERSIONS
+    assert {"tools", "resources"} <= discovery["result"]["capabilities"].keys()
+    assert_cache_hints(discovery)
+
+    tools = call(request(2, "tools/list"))
+    assert_native_tools(tools)
+    assert tool_schemas(tools) == legacy_schemas
+    assert_cache_hints(tools)
+
+    pack = pack_message(3)
+    pack["params"]["arguments"]["root_uri"] = Path(
+        os.environ.get("REPO_PATH", os.getcwd())
+    ).resolve().as_uri()
+    assert_pack(call(pack))
+    rejected = pack_message(4)
+    rejected["params"]["arguments"]["project_id"] = "nonexistent-smoke-project"
+    result = call(rejected)["result"]
+    assert result["isError"] and "unknown project_id" in result["content"][0]["text"]
+
+    resources = call(request(5, "resources/list"))
+    assert_resources(resources)
+    assert_cache_hints(resources)
+    templates = call(request(6, "resources/templates/list"))
+    assert_cache_hints(templates)
+    summary = call(request(7, "resources/read", {"uri": "repo://summary"}))
+    assert_summary_resource(summary)
+    assert_cache_hints(summary, private=True)
+
+    call(continuation_pack_message(8))
+    assert_continuation_reused(call(continuation_pack_message(9)))
+
+    unsupported = sessionless_message(request(10, "tools/list"))
+    unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2099-01-01"
+    error = exchange(unsupported, 400)["error"]
+    assert error["code"] == -32022
+    assert error["data"]["requested"] == "2099-01-01"
+    assert set(error["data"]["supported"]) == SUPPORTED_VERSIONS
+    for request_id, key in enumerate(("protocolVersion", "clientCapabilities"), 11):
+        missing = sessionless_message(request(request_id, "tools/list"))
+        del missing["params"]["_meta"][f"io.modelcontextprotocol/{key}"]
+        assert exchange(missing, 400)["error"]["code"] == -32602
 
 
 def write_stdio(process: subprocess.Popen[str], message: dict[str, Any]) -> None:
@@ -155,7 +232,7 @@ def assert_summary_resource(response: dict[str, Any]) -> None:
     assert summary["file_count"] > 0
 
 
-def smoke_stdio(binary: Path) -> None:
+def smoke_stdio(binary: Path, protocol_version: str = PROTOCOL_VERSION) -> dict[str, Any]:
     environment = os.environ.copy()
     environment["MCP_CONTEXT_STATE_DIR"] = "/tmp/mcp-context-native-smoke-stdio"
     process = subprocess.Popen(
@@ -167,9 +244,10 @@ def smoke_stdio(binary: Path) -> None:
         text=True,
     )
     try:
-        write_stdio(process, initialize_message())
+        write_stdio(process, initialize_message(protocol_version))
         initialized = read_stdio(process)
         assert initialized["id"] == 1
+        assert initialized["result"]["protocolVersion"] == protocol_version
         assert initialized["result"]["serverInfo"]["name"] == "mcp-context-manager"
 
         write_stdio(process, {"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -193,6 +271,29 @@ def smoke_stdio(binary: Path) -> None:
             request(8, "resources/read", {"uri": "repo://summary"}),
         )
         assert_summary_resource(read_stdio(process))
+        return tool_schemas(tools)
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def smoke_sessionless_stdio(binary: Path, legacy_schemas: dict[str, Any]) -> None:
+    environment = os.environ.copy()
+    environment["MCP_CONTEXT_STATE_DIR"] = "/tmp/mcp-context-native-smoke-stdio"
+    process = subprocess.Popen(
+        [str(binary), "--transport", "stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=environment,
+        text=True,
+    )
+    try:
+        def exchange(message: dict[str, Any], _status: int) -> dict[str, Any]:
+            write_stdio(process, message)
+            return read_stdio(process)
+
+        exercise_sessionless(exchange, legacy_schemas)
     finally:
         process.terminate()
         process.wait(timeout=5)
@@ -214,6 +315,7 @@ def http_json(
     host_header: str | None = None,
     accept: str = "application/json, text/event-stream",
     content_type: str = "application/json",
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], dict[str, Any] | None]:
     headers = {
         "Accept": accept,
@@ -222,6 +324,7 @@ def http_json(
     if session_id:
         headers["Mcp-Session-Id"] = session_id
         headers["MCP-Protocol-Version"] = protocol_version
+    headers.update(extra_headers or {})
     if host_header is not None:
         headers["Host"] = host_header
     connection = http.client.HTTPConnection(
@@ -344,7 +447,7 @@ def wait_for_health(
     raise RuntimeError(f"native HTTP server did not become healthy: {last_error}")
 
 
-def smoke_http(binary: Path) -> None:
+def smoke_http(binary: Path, legacy_schemas: dict[str, Any]) -> None:
     port = unused_port()
     environment = os.environ.copy()
     environment.pop("MCP_HTTP_BEARER_TOKEN", None)
@@ -369,6 +472,46 @@ def smoke_http(binary: Path) -> None:
         assert health["status"] == "ok"
         assert health["native"] is True
 
+        def exchange(message: dict[str, Any], expected_status: int) -> dict[str, Any]:
+            meta = message["params"]["_meta"]
+            request_headers = {
+                "MCP-Protocol-Version": meta.get(
+                    "io.modelcontextprotocol/protocolVersion", SESSIONLESS_VERSION
+                ),
+                "Mcp-Method": message["method"],
+            }
+            if message["method"] == "tools/call":
+                request_headers["Mcp-Name"] = message["params"]["name"]
+            elif message["method"] == "resources/read":
+                request_headers["Mcp-Name"] = message["params"]["uri"]
+            status, headers, response = http_json(
+                port, message, extra_headers=request_headers
+            )
+            assert status == expected_status, (status, response)
+            assert "mcp-session-id" not in headers
+            assert response is not None
+            return response
+
+        exercise_sessionless(exchange, legacy_schemas)
+        sessionless_tools_request = sessionless_message(request(20, "tools/list"))
+        sessionless_headers = {
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": SESSIONLESS_VERSION,
+            "Mcp-Method": "tools/list",
+        }
+        for header, value in (
+            ("Host", "attacker.example"),
+            ("Origin", "https://attacker.example"),
+        ):
+            status, rejected = rest_json(
+                port,
+                "POST",
+                "/mcp",
+                payload=sessionless_tools_request,
+                headers={**sessionless_headers, header: value},
+            )
+            assert status == 403 and rejected["message"] == f"{header} is not allowed"
+
         status, headers, initialized = http_json(port, initialize_message())
         assert status == 200
         assert initialized is not None and initialized["id"] == 1
@@ -389,6 +532,7 @@ def smoke_http(binary: Path) -> None:
         assert status == 200
         assert tools is not None and tools["id"] == 2
         assert_native_tools(tools)
+        assert tool_schemas(tools) == legacy_schemas
 
         status, _, lookup = http_json(port, lookup_message(3), session_id=session_id)
         assert status == 200 and lookup is not None
@@ -478,48 +622,12 @@ def smoke_http(binary: Path) -> None:
             )
             assert status == 200 and tools is not None
             assert_native_tools(tools)
-
-        sessionless_message = {
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/list",
-            "params": {
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "native-smoke",
-                        "version": "1.0",
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": {},
-                }
-            },
-        }
-        sessionless_headers = {
-            "Accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": "2026-07-28",
-            "Mcp-Method": "tools/list",
-        }
-        status, sessionless_tools = rest_json(
-            port,
-            "POST",
-            "/mcp",
-            payload=sessionless_message,
-            headers=sessionless_headers,
-        )
-        assert status == 200 and sessionless_tools["id"] == 7
-        assert_native_tools(sessionless_tools)
-        for header, value in (
-            ("Host", "attacker.example"),
-            ("Origin", "https://attacker.example"),
-        ):
-            status, rejected = rest_json(
-                port,
-                "POST",
-                "/mcp",
-                payload=sessionless_message,
-                headers={**sessionless_headers, header: value},
+            assert tool_schemas(tools) == legacy_schemas
+            status, _, pack = http_json(
+                port, pack_message(3), session_id=legacy_session, protocol_version=version
             )
-            assert status == 403 and rejected["message"] == f"{header} is not allowed"
+            assert status == 200 and pack is not None
+            assert_pack(pack)
 
         status, _, case_initialized = http_json(
             port,
@@ -653,8 +761,11 @@ def main() -> int:
     if not binary.is_file():
         parser.error(f"binary does not exist: {binary}")
 
-    smoke_stdio(binary)
-    smoke_http(binary)
+    legacy_schemas = smoke_stdio(binary)
+    for version in LEGACY_VERSIONS[1:]:
+        assert smoke_stdio(binary, version) == legacy_schemas
+    smoke_sessionless_stdio(binary, legacy_schemas)
+    smoke_http(binary, legacy_schemas)
     smoke_http_security(binary)
     smoke_http_auth_configuration(binary)
     print(
