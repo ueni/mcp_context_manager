@@ -582,10 +582,18 @@ or traces.
 
 ## Transport and HTTP security
 
-RMCP provides stdio and Streamable HTTP. Session-based protocol revisions
-through 2025-11-25 retain HTTP sessions that expire after 30 idle minutes.
-Newer and unknown revisions follow the RMCP 3 defaults, including sessionless
-requests. Axum also serves `/healthz`, `/mcp/healthz`, `/v1/mcp/tools`,
+RMCP 3 provides stdio and Streamable HTTP for protocol revisions `2024-11-05`,
+`2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`. Legacy clients
+use the initialization handshake and HTTP sessions that expire after 30 idle
+minutes. In the 2026-07-28 revision, `server/discover` advertises supported
+versions and capabilities. Every request carries its protocol version and client
+capabilities in `_meta`, with optional client info. Streamable HTTP also requires
+`MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` where applicable, without
+a session identifier. RMCP validates the request metadata and protocol version,
+and supplies cache hints (`ttlMs`, `cacheScope`) on cacheable results. Dynamic
+repository resource reads use private scope. Both lifecycle models use the same
+project registry, bounded execution paths, and explicit `memory_session`
+continuation key. Axum also serves `/healthz`, `/mcp/healthz`, `/v1/mcp/tools`,
 `/v1/context/pack`, and reference routes.
 
 Every HTTP route enforces an exact Host allowlist. Requests that include Origin

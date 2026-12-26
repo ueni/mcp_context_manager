@@ -443,6 +443,18 @@ Use `--version` to inspect the embedded release version.
 
 ## HTTP transport and security
 
+Both stdio and Streamable HTTP support MCP revisions `2024-11-05`,
+`2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`. The older
+revisions use the `initialize` handshake and HTTP sessions with a 30-minute
+idle timeout. Clients using `2026-07-28` can call `server/discover`,
+`tools/list`, and tools directly using per-request `_meta` containing the
+protocol version and client capabilities, with optional client info. HTTP
+requests include the corresponding `MCP-Protocol-Version` and `Mcp-Method` headers, plus
+`Mcp-Name` where required, and need no session ID. Cacheable responses carry
+`ttlMs` and `cacheScope` hints, with private scope for repository-derived
+data. Iterative packs use the explicit `memory_session` key across both
+protocol generations.
+
 Streamable HTTP clients connect to `http://localhost:8000/mcp`. All HTTP routes
 enforce exact Host validation. Browser requests with an `Origin` header also
 require an exact allowed origin. Optional bearer authentication applies to
@@ -475,7 +487,7 @@ HTTP routes:
 | `GET /healthz` | Native process health and version. |
 | `GET /mcp/healthz` | Health under the MCP base path. |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | Unauthenticated RFC 9728 Protected Resource Metadata discovery; Host and Origin validation still apply. |
-| `POST /mcp` | Stateful Streamable HTTP MCP endpoint. Sessions expire after 30 idle minutes. |
+| `POST /mcp` | Streamable HTTP MCP endpoint. Legacy sessions expire after 30 idle minutes. MCP 2026-07-28 requests are sessionless. |
 | `GET /v1/mcp/tools` | Diagnostic list of public context tool names. |
 | `POST /v1/context/pack` | Direct `context_pack.v2`; accepts `prompt` or the REST-only alias `task`. |
 | `GET /v1/context/references/{reference_id}` | Direct reference resolution. |

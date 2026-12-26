@@ -1262,6 +1262,229 @@ mod tests {
         serde_json::from_value(json!({"prompt": prompt, "max_items": 2})).expect("pack request")
     }
 
+    fn test_mcp_service(
+        registry: Arc<ProjectRegistry>,
+        idle_timeout: Duration,
+    ) -> (NativeMcpService, Arc<LocalSessionManager>) {
+        let mut sessions = LocalSessionManager::default();
+        sessions.session_config.keep_alive = Some(idle_timeout);
+        let sessions = Arc::new(sessions);
+        let service = StreamableHttpService::new(
+            move || Ok(ContextServer::new(Arc::clone(&registry))),
+            Arc::clone(&sessions),
+            StreamableHttpServerConfig::default()
+                .with_json_response(true)
+                .with_sse_keep_alive(None),
+        );
+        (service, sessions)
+    }
+
+    async fn test_mcp_post(
+        service: NativeMcpService,
+        message: Value,
+        version: &str,
+        session: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::post("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("MCP-Protocol-Version", version);
+        if let Some(session) = session {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        if version == "2026-07-28" {
+            request = request.header("Mcp-Method", message["method"].as_str().unwrap());
+            if let Some(name) = message["params"]["name"].as_str() {
+                request = request.header("Mcp-Name", name);
+            }
+        }
+        let response = tower::ServiceExt::oneshot(
+            service,
+            request
+                .body(Body::from(message.to_string()))
+                .expect("MCP request"),
+        )
+        .await
+        .expect("MCP response");
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.expect("response body").to_bytes();
+        (parts.status, parts.headers, body.to_vec())
+    }
+
+    fn sessionless_pack() -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "context_pack",
+                "arguments": {"prompt": "find bounded fixture"},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn sessionless_mcp_obeys_concurrency_limit_and_deadline() {
+        let (_root, _state, registry) =
+            bounded_fixture_registry(1, Duration::from_millis(200), Duration::from_millis(50), 1);
+        registry.default_engine().expect("prebuilt engine");
+        let (service, _) = test_mcp_service(Arc::clone(&registry), MCP_SESSION_IDLE_TIMEOUT);
+        let permit = registry.hold_blocking_permit().await;
+        let (status, headers, body) =
+            test_mcp_post(service.clone(), sessionless_pack(), "2026-07-28", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("mcp-session-id"));
+        let response: Value = serde_json::from_slice(&body).expect("MCP JSON");
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("context_pack busy")
+        );
+        assert_eq!(registry.blocking_snapshot().1, 0);
+        drop(permit);
+
+        registry.set_blocking_hook(Arc::new(|control| {
+            loop {
+                control.check()?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+        let (status, _, body) =
+            test_mcp_post(service, sessionless_pack(), "2026-07-28", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&body).expect("MCP JSON");
+        assert_eq!(response["result"]["isError"], true);
+        let error = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            error.starts_with("context_pack timed out")
+                || error.starts_with("context_pack cancellation grace"),
+            "{error}"
+        );
+        assert_eq!(registry.blocking_snapshot().1, 0);
+        assert_eq!(registry.blocking_snapshot().2, 0);
+    }
+
+    #[tokio::test]
+    async fn sessionless_mcp_selects_each_project_independently() {
+        let root = tempfile::tempdir().expect("repository root");
+        let state = tempfile::tempdir().expect("state root");
+        let alternate = tempfile::tempdir().expect("alternate project");
+        std::fs::write(root.path().join("Cargo.toml"), "[workspace]\n").expect("project marker");
+        std::fs::write(root.path().join("source-0.rs"), "fn bounded_fixture() {}\n")
+            .expect("default source");
+        std::fs::write(alternate.path().join("Cargo.toml"), "[workspace]\n")
+            .expect("alternate project marker");
+        std::fs::write(
+            alternate.path().join("alternate.rs"),
+            "fn alternate_fixture() {}\n",
+        )
+        .expect("alternate source");
+        let registry = Arc::new(
+            ProjectRegistry::new(
+                root.path().to_owned(),
+                state.path().to_owned(),
+                vec![root.path().to_owned(), alternate.path().to_owned()],
+                Vec::new(),
+            )
+            .expect("registry"),
+        );
+        let (service, _) = test_mcp_service(registry, MCP_SESSION_IDLE_TIMEOUT);
+        let mut message = sessionless_pack();
+        message["params"]["arguments"] = json!({
+            "prompt": "find alternate_fixture",
+            "root_uri": url::Url::from_directory_path(alternate.path()).expect("root URI").as_str(),
+            "focus_paths": ["alternate.rs"],
+        });
+        let (status, _, body) = test_mcp_post(service.clone(), message, "2026-07-28", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&body).expect("MCP JSON");
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        let pack: Value = serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("pack text"),
+        )
+        .expect("pack JSON");
+        assert_eq!(pack["v"], 2);
+        assert_eq!(pack["paths"], json!(["alternate.rs"]));
+
+        let mut message = sessionless_pack();
+        message["params"]["arguments"]["focus_paths"] = json!(["source-0.rs"]);
+        let (status, _, body) = test_mcp_post(service, message, "2026-07-28", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&body).expect("MCP JSON");
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        let pack: Value = serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("pack text"),
+        )
+        .expect("pack JSON");
+        assert_eq!(pack["paths"], json!(["source-0.rs"]));
+    }
+
+    #[tokio::test]
+    async fn legacy_mcp_sessions_expire_after_idle_timeout() {
+        assert_eq!(MCP_SESSION_IDLE_TIMEOUT, Duration::from_secs(30 * 60));
+        let (_root, _state, registry) =
+            bounded_fixture_registry(1, Duration::from_secs(5), Duration::from_millis(50), 1);
+        // Exercise the same session manager with a short idle timeout.
+        let (service, sessions) = test_mcp_service(registry, Duration::from_millis(300));
+        for version in ["2025-03-26", "2025-06-18", "2025-11-25"] {
+            let (status, headers, _) = test_mcp_post(
+                service.clone(),
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":version,"capabilities":{},"clientInfo":{"name":"test","version":"1"}
+                }}),
+                version, None,
+            ).await;
+            assert_eq!(status, StatusCode::OK);
+            let session = headers["mcp-session-id"].to_str().unwrap();
+            let (status, _, _) = test_mcp_post(
+                service.clone(),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                version,
+                Some(session),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let (status, _, _) = test_mcp_post(
+                service.clone(),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                version,
+                Some(session),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let session_id: SessionId = session.to_owned().into();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while sessions
+                    .has_session(&session_id)
+                    .await
+                    .expect("session lookup")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("idle session expires");
+            let (status, _, _) = test_mcp_post(
+                service.clone(),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+                version,
+                Some(session),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn queue_deadline_is_stable_before_server_budget() {
         let (_root, _state, registry) =
