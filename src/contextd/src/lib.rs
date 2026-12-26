@@ -1489,6 +1489,18 @@ mod tests {
 
         let (_root, _state, registry) =
             bounded_fixture_registry(20, Duration::from_secs(5), Duration::from_millis(100), 1);
+        let server = ContextServer::new(Arc::clone(&registry));
+        let request: ContextAdminRequest =
+            serde_json::from_value(json!({"mode": "warmup"})).expect("warmup request");
+        // Complete the cold warmup before timing the controlled executor phase.
+        let response = server
+            .context_admin(Parameters(request.clone()))
+            .await
+            .expect("cold warmup response");
+        let response: Value = serde_json::from_str(&response).expect("cold warmup JSON");
+        assert_eq!(response["schema"], "context_index.warmup.v1");
+        assert_eq!(registry.runtime_status()["blocking"]["engine_builds"], 1);
+        assert_eq!(registry.runtime_status()["blocking"]["completed"], 1);
         let permit = registry.hold_blocking_permit().await;
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
@@ -1503,9 +1515,6 @@ mod tests {
             Ok(())
         }));
 
-        let server = ContextServer::new(Arc::clone(&registry));
-        let request: ContextAdminRequest =
-            serde_json::from_value(json!({"mode": "warmup"})).expect("warmup request");
         let warmup = tokio::spawn(async move { server.context_admin(Parameters(request)).await });
         tokio::time::timeout(Duration::from_secs(1), async {
             while registry.blocking_snapshot().2 == 0 {
@@ -1514,7 +1523,11 @@ mod tests {
         })
         .await
         .expect("manual warmup queues behind the shared permit");
-        assert_eq!(registry.runtime_status()["blocking"]["engine_builds"], 0);
+        assert_eq!(registry.runtime_status()["blocking"]["engine_builds"], 1);
+        assert_eq!(registry.runtime_status()["blocking"]["completed"], 1);
+        assert_eq!(registry.blocking_snapshot().0, 0);
+        assert_eq!(registry.blocking_snapshot().1, 0);
+        assert!(!entered.load(Ordering::Acquire));
 
         tokio::time::timeout(
             Duration::from_millis(100),
@@ -1543,6 +1556,7 @@ mod tests {
         let response: Value = serde_json::from_str(&response).expect("warmup JSON");
         assert_eq!(response["schema"], "context_index.warmup.v1");
         assert_eq!(registry.runtime_status()["blocking"]["engine_builds"], 1);
+        assert_eq!(registry.runtime_status()["blocking"]["completed"], 2);
         assert_eq!(registry.blocking_snapshot().0, 1);
         assert_eq!(registry.blocking_snapshot().1, 0);
         assert_eq!(registry.blocking_snapshot().2, 0);
