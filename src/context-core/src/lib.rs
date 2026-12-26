@@ -72,7 +72,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use context_index::{
     Chunk, IndexSnapshot, IndexStats, ProjectIndex, SearchHit, SymbolRecord, WikiSearchIndex,
     WorkControl, git_exclude_pathspecs, is_ignored_repository_path, normalize_terms,
-    repository_signature_for_project_controlled, validate_relative_path,
+    repository_path_metadata, repository_signature_for_project_controlled, validate_relative_path,
 };
 use context_store::{ReferenceValidation, StateStore};
 use notify::{
@@ -3854,7 +3854,13 @@ impl ProjectEngine {
             if path == "." || path.starts_with("reference-corpus/") {
                 continue;
             }
-            let metadata = fs::metadata(index.root().join(&path)).ok();
+            let Ok(metadata) = repository_path_metadata(index.root(), &path) else {
+                shared
+                    .metrics
+                    .git_diff_reload_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             let modified_nanos = metadata
                 .as_ref()
                 .and_then(|metadata| metadata.modified().ok())
@@ -5888,7 +5894,7 @@ fn load_cache_checkpoint(
         let Ok(relative) = validate_relative_path(&entry.key.path) else {
             continue;
         };
-        let Ok(metadata) = fs::metadata(root.join(relative)) else {
+        let Ok(Some(metadata)) = repository_path_metadata(root, &relative) else {
             continue;
         };
         let modified = metadata

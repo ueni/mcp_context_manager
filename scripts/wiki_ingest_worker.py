@@ -173,6 +173,18 @@ def extract_pdf(pdf: Path, directory: Path) -> tuple[str, list[int]]:
     return text, starts
 
 
+class MCPRedirectError(ValueError):
+    pass
+
+
+class RejectMCPRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise MCPRedirectError(f"MCP endpoint redirect refused (HTTP {code})")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 class MCPClient:
     """Small Streamable HTTP client; credentials are read from the environment."""
 
@@ -181,7 +193,9 @@ class MCPClient:
         self.session = None
         self.sequence = 0
         # Do not route the configured local MCP endpoint through environment proxies.
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), RejectMCPRedirect()
+        )
         self.rpc(
             "initialize",
             {
@@ -309,6 +323,8 @@ def main() -> int:
             )
         )
         return 0
+    except MCPRedirectError:
+        print(json.dumps({"status": "failed", "reason": "MCP endpoint redirect refused"}))
     except FileNotFoundError:
         print(
             json.dumps(

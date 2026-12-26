@@ -349,9 +349,8 @@ fn validate_text(name: &str, value: &str, max: usize) -> Result<()> {
 }
 
 fn reject_symlink_components(root: &Path, relative: &str) -> Result<()> {
-    let relative = validate_relative_path(relative)?;
     let mut current = root.to_path_buf();
-    for component in Path::new(&relative).components() {
+    for component in Path::new(relative).components() {
         current.push(component);
         let metadata = fs::symlink_metadata(&current)
             .with_context(|| format!("reference corpus path does not exist: {relative}"))?;
