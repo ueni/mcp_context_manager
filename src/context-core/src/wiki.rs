@@ -37,6 +37,8 @@ pub struct WikiHub {
     snapshot: RwLock<Arc<Snapshot>>,
     publication: Mutex<()>,
     monitoring: AtomicBool,
+    #[cfg(test)]
+    refresh_workers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl WikiHub {
@@ -51,6 +53,8 @@ impl WikiHub {
             })),
             publication: Mutex::new(()),
             monitoring: AtomicBool::new(false),
+            #[cfg(test)]
+            refresh_workers: Mutex::new(Vec::new()),
         })
     }
 
@@ -565,7 +569,10 @@ impl WikiHub {
         let flag = Arc::clone(&project.refreshing);
         let worker_flag = Arc::clone(&flag);
         let pending_flag = Arc::clone(&project.refresh_pending);
-        if thread::Builder::new()
+        // Register each test worker before a test can drain the handles.
+        #[cfg(test)]
+        let mut refresh_workers = self.refresh_workers.lock().unwrap();
+        match thread::Builder::new()
             .name("wiki-ingest".into())
             .spawn(move || {
                 let mut error_retry_remaining = 1;
@@ -613,10 +620,12 @@ impl WikiHub {
                         return;
                     }
                 }
-            })
-            .is_err()
-        {
-            flag.store(false, Ordering::Release);
+            }) {
+            Ok(_worker) => {
+                #[cfg(test)]
+                refresh_workers.push(_worker);
+            }
+            Err(_) => flag.store(false, Ordering::Release),
         }
     }
 
@@ -1623,8 +1632,9 @@ mod tests {
         project
             .freshness
             .set_activity_age_for_test(PROJECT_DORMANT_MS);
-        // Claim the refresh flag only after any startup publication has
-        // finished. An unconditional store can race with a running worker.
+        // Claim the refresh flag and then join startup workers before
+        // injecting pending work. A worker can check the pending flag once
+        // more after releasing the refresh flag.
         let idle_deadline = Instant::now() + StdDuration::from_secs(2);
         while project
             .refreshing
@@ -1636,6 +1646,10 @@ mod tests {
                 "startup refresh did not finish"
             );
             thread::sleep(StdDuration::from_millis(5));
+        }
+        let workers = std::mem::take(&mut *hub.refresh_workers.lock().unwrap());
+        for worker in workers {
+            worker.join().expect("startup wiki worker");
         }
         project.refresh_pending.store(true, Ordering::Release);
         let attempts_before = project
@@ -1651,6 +1665,7 @@ mod tests {
             attempts_before
         );
 
+        assert!(project.refresh_pending.load(Ordering::Acquire));
         project.refreshing.store(false, Ordering::Release);
         project.freshness.note_foreground();
         let wake_deadline = Instant::now() + StdDuration::from_secs(2);
