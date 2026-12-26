@@ -537,15 +537,20 @@ the active selector. Responses use `agent_wiki.*.v1` schemas. Page/source
 identifiers, revision hashes, content, source status, and citations are stable;
 generation counters, timings, and indexing counts are diagnostic.
 
-LMDB stores immutable wiki revisions and compare-and-swap current pointers.
-Consolidation checks and publishes every affected pointer in one transaction.
-Old revisions remain addressable without TTL. Source snapshots use immutable
-normalized-text hashes, UTF-8 byte ranges, and line ranges, including PDF page
-provenance. Long single-line sources remain searchable without truncating
-subsequent text. Queue
-claim/completion and imported source records use transactional state transitions;
-claims carry an attempt number and a ten-minute lease. Unknown rights metadata,
-hash mismatch, malformed page locations, and sensitive text prevent import.
+LMDB stores immutable authored wiki page revisions and compare-and-swap current
+page pointers. Consolidation checks and publishes every affected pointer in one
+transaction. Old page revisions remain addressable without TTL. Source snapshots
+use normalized-text hashes, UTF-8 byte ranges, and line ranges, including PDF
+page provenance. Long single-line sources remain searchable without truncating
+subsequent text. Job claims, completion and imported source records use
+transactional state transitions;
+claims carry an attempt number and a ten-minute lease. Ingestion compares the
+individual job record; concurrent imports of the same URL/version can replace
+the current source pointer or overwrite provenance metadata when both jobs
+first import the same text hash. Unknown rights status, hash mismatch, malformed page
+locations, and sensitive text prevent import. Rights evidence is a nonempty
+field bounded to 2,048 bytes with an `https://` prefix check; the submitter
+verifies the URL and local-use rights.
 
 A registry-authorized `WikiHub` publishes one deterministic Tantivy snapshot,
 with keyed document metadata and per-project source views. A candidate projection
