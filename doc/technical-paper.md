@@ -582,8 +582,10 @@ or traces.
 
 ## Transport and HTTP security
 
-RMCP provides stdio and stateful Streamable HTTP. HTTP sessions expire after 30
-idle minutes. Axum also serves `/healthz`, `/mcp/healthz`, `/v1/mcp/tools`,
+RMCP provides stdio and Streamable HTTP. Session-based protocol revisions
+through 2025-11-25 retain HTTP sessions that expire after 30 idle minutes.
+Newer and unknown revisions follow the RMCP 3 defaults, including sessionless
+requests. Axum also serves `/healthz`, `/mcp/healthz`, `/v1/mcp/tools`,
 `/v1/context/pack`, and reference routes.
 
 Every HTTP route enforces an exact Host allowlist. Requests that include Origin

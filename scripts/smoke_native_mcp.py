@@ -32,12 +32,12 @@ def request(
     return message
 
 
-def initialize_message() -> dict[str, Any]:
+def initialize_message(protocol_version: str = PROTOCOL_VERSION) -> dict[str, Any]:
     return request(
         1,
         "initialize",
         {
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": protocol_version,
             "capabilities": {},
             "clientInfo": {"name": "native-milestone-zero", "version": "1.0"},
         },
@@ -209,6 +209,7 @@ def http_json(
     message: dict[str, Any],
     *,
     session_id: str | None = None,
+    protocol_version: str = PROTOCOL_VERSION,
     host: str = "127.0.0.1",
     host_header: str | None = None,
     accept: str = "application/json, text/event-stream",
@@ -220,7 +221,7 @@ def http_json(
     }
     if session_id:
         headers["Mcp-Session-Id"] = session_id
-        headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
+        headers["MCP-Protocol-Version"] = protocol_version
     if host_header is not None:
         headers["Host"] = host_header
     connection = http.client.HTTPConnection(
@@ -456,6 +457,69 @@ def smoke_http(binary: Path) -> None:
             headers={"Origin": f"http://127.0.0.1:{port}"},
         )
         assert status == 200
+
+        for version in ("2025-06-18", "2025-11-25"):
+            status, headers, initialized = http_json(port, initialize_message(version))
+            assert status == 200 and initialized is not None
+            assert initialized["result"]["protocolVersion"] == version
+            legacy_session = headers["mcp-session-id"]
+            status, _, body = http_json(
+                port,
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                session_id=legacy_session,
+                protocol_version=version,
+            )
+            assert status == 202 and body is None
+            status, _, tools = http_json(
+                port,
+                request(2, "tools/list"),
+                session_id=legacy_session,
+                protocol_version=version,
+            )
+            assert status == 200 and tools is not None
+            assert_native_tools(tools)
+
+        sessionless_message = {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "native-smoke",
+                        "version": "1.0",
+                    },
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }
+            },
+        }
+        sessionless_headers = {
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2026-07-28",
+            "Mcp-Method": "tools/list",
+        }
+        status, sessionless_tools = rest_json(
+            port,
+            "POST",
+            "/mcp",
+            payload=sessionless_message,
+            headers=sessionless_headers,
+        )
+        assert status == 200 and sessionless_tools["id"] == 7
+        assert_native_tools(sessionless_tools)
+        for header, value in (
+            ("Host", "attacker.example"),
+            ("Origin", "https://attacker.example"),
+        ):
+            status, rejected = rest_json(
+                port,
+                "POST",
+                "/mcp",
+                payload=sessionless_message,
+                headers={**sessionless_headers, header: value},
+            )
+            assert status == 403 and rejected["message"] == f"{header} is not allowed"
 
         status, _, case_initialized = http_json(
             port,
