@@ -112,12 +112,17 @@ upsert refreshes that source basis. Legacy rows without a basis are reported
 as `unverified`, remain queryable, and are not injected into packs. Knowledge
 is bounded evidence, not an instruction channel.
 
-## Agent-only shared project wiki
+## Shared project wiki and optional clients
 
 The wiki keeps cited project knowledge beyond a single agent context window.
-There is no human UI or model service. Agents add structured claims and
-consolidate revisioned pages; the native server stores and searches generated
-state while repository sources remain read-only.
+Agents add structured claims and consolidate revisioned pages; the native server
+stores and searches generated state while repository sources remain read-only.
+The shared wiki, bounded automatic wiki evidence in packs, persisted bounded
+caches, optional PDF companion and optional terminal monitor are accepted
+extensions of the context layer. `contextd` remains headless, with no browser
+or web UI, network download, PDF extraction, OCR or model inference. The
+monitor (`monitor.py`) and allowlisted PDF worker run as external clients.
+See the [threat model](doc/threat-model.md) for their trust boundaries.
 
 Git worktrees keep their path-derived `project_id`, source index, cache,
 continuations, and watcher state separate. `repository_id` is an opaque digest
@@ -187,8 +192,10 @@ available for explicit inspection and are withheld from automatic packs.
 Before context compaction, agents should publish reusable findings, consolidate
 related pages, and call `context_memory(mode="compact", focus=...)`. Its
 `wiki_references` preserve exact revisions. Page revisions have no age expiry;
-explicit project-state deletion removes them. Clients must follow the tool
-workflow; this server does not control native client context compaction.
+checkout retirement preserves shared revisions. Deleting shared wiki state alone
+can trigger automatic re-import because checkout-local legacy originals survive
+and migration completion markers live in the destination. Clients must follow
+the tool workflow; this server does not control native client context compaction.
 
 ### Optional online datasheet companion
 
@@ -222,7 +229,8 @@ cargo run -p context-testkit --bin benchmark-wiki --release
 
 It reports build/first-query latency, warm p50/p95/p99, bounded results, and
 identifier recall. These measurements establish a baseline; no absolute wiki
-latency SLA is asserted. See the [recorded sample](benchmarks/baselines/agent-wiki-native.json)
+latency SLA or measured end-to-end retrieval-quality improvement is asserted.
+See the [recorded sample](benchmarks/baselines/agent-wiki-native.json)
 and [validation report](doc/wiki-validation.md). Existing native pack benchmark
 gates remain separate.
 
@@ -693,3 +701,23 @@ historical artifacts.
 The pre-migration dirty worktree patch is retained as
 `benchmarks/baselines/python-v1-pre-rust-dirty-worktree.patch`; it is not part
 of the production runtime.
+
+The [cache-removal validation](doc/cache-removal-validation.md) records the
+accepted migration limits: removed cache/frontier formats are not imported,
+and old generated cache records remain unused. Current native contracts are
+authoritative. Python v1 and rollback artifacts are historical evidence; rollback
+requires an independently retained prior binary and compatible state, with no
+in-tree compatibility path. See also the [wiki validation](doc/wiki-validation.md)
+and [threat model](doc/threat-model.md).
+
+### Integration traceability
+
+ueni accepted the integrated scope and migration limits on 2026-10-17. The
+untraced integration range `38450b4..a1f6b91` (within `72507fa..a1f6b91`,
+including refresh baseline `38450b4`) has no source issue or linked pull request
+for its integrated feature work. It includes the wiki (`532e108`), PDF companion
+(`4d0d613`), cache/frontier removal (`b5d7880`), operator wiki browser
+(`d776f47`, `ffbfd15`) and persisted bounded caches (`a1f6b91`). Later changes
+are described in the current threat model without extending that acceptance
+record. Future feature work must use a source issue and a linked, reviewed pull
+request.

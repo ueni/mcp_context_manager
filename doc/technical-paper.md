@@ -166,8 +166,11 @@ wiki records are imported in stable project-id order. Page revisions are copied
 transactionally with deterministic conflict aliases; a per-page marker makes
 interrupted imports restartable and prevents a retry from replacing a shared
 edit. Immutable page bodies remain content-equivalent under their revision
-hashes. Existing shared content wins on repeat imports. Markdown and governed
-corpus source ids include the checkout id; every shared page is evaluated
+hashes. Existing shared content wins on repeat imports.
+`StateStore::migrate_wiki_from` retains checkout-local originals and records
+completion in the destination; deleting shared wiki state alone permits automatic
+re-import. Markdown and governed corpus source ids include the checkout id;
+every shared page is evaluated
 against the requesting checkout's branch, declared applicability, index, and
 source fingerprints. Non-Git projects receive a stable local wiki owner and
 keep their single-project behavior through the durable migration path.
@@ -570,7 +573,13 @@ The optional Python/Poppler companion is outside the native runtime. It claims
 supplied publisher URLs, validates/pins public HTTPS addresses, revalidates
 redirects, bounds extraction, and submits text through the same public MCP
 contract. Raw PDFs remain in temporary worker staging. No downloader, extractor,
-OCR engine, human UI, embedding dependency, or synthesis model runs in contextd.
+OCR engine, browser/web UI, embedding dependency, or model inference runs in
+`contextd`. The optional terminal monitor (`monitor.py`) browses wiki and
+generated state through MCP as an external operator client. These extensions
+remain within the context layer; see the [threat model](threat-model.md) for
+trust boundaries and residual risks. The [wiki validation](wiki-validation.md)
+records reproducible lexical search baselines, with neither an SLA nor a
+measurement of end-to-end retrieval-quality improvement.
 
 ## Redaction and untrusted repository content
 
@@ -598,15 +607,19 @@ continuation key. Axum also serves `/healthz`, `/mcp/healthz`, `/v1/mcp/tools`,
 
 Every HTTP route enforces an exact Host allowlist. Requests that include Origin
 must match the exact Origin allowlist. Optional bearer authentication applies
-to MCP, REST, and health, and token comparison is constant time. The Docker
-image binds its published port to host loopback by default and runs as a
-non-root user.
+to MCP, REST, and health except Protected Resource Metadata discovery, and token
+comparison is constant time. The Docker image binds its published port to host
+loopback by default and runs as a non-root user.
 
 ## Measurement and acceptance
 
 Frozen Python v1 contract captures are archived migration evidence, not a
 runnable oracle or compatibility layer. Current native contracts define the
-active schemas, and native pack checks cover required paths, anchors, source
+active schemas. Removed cache/frontier formats have no import path; old generated
+cache records remain unused. Python v1 and rollback captures are historical
+evidence. Rollback requires independently retained prior binaries and compatible
+state. See [cache-removal validation](cache-removal-validation.md) for the accepted
+migration limits. Native pack checks cover required paths, anchors, source
 intervals, evidence semantics, and deferred reference resolution.
 
 The native performance gate measures:
