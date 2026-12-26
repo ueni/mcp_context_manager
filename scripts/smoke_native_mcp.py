@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -285,6 +286,83 @@ def smoke_stdio(binary: Path, protocol_version: str = PROTOCOL_VERSION) -> dict[
     finally:
         process.terminate()
         process.wait(timeout=5)
+
+
+def smoke_wiki_ingestion(binary: Path) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        fixture = Path(directory)
+        repo = fixture / "repo"
+        linked = fixture / "linked"
+        repo.mkdir()
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *args], check=True)
+
+        git("init", "-q")
+        git(
+            "-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "initial",
+        )
+        git("worktree", "add", "-qb", "linked", str(linked))
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "REPO_PATH": str(repo),
+                "MCP_CONTEXT_STATE_DIR": str(fixture / "state"),
+            }
+        )
+        process = subprocess.Popen(
+            [str(binary), "--transport", "stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            text=True,
+        )
+        try:
+            def call(
+                request_id: int, root: Path, action: str, wiki: dict[str, Any]
+            ) -> dict[str, Any]:
+                message = request(
+                    request_id,
+                    "tools/call",
+                    {
+                        "name": "context_admin",
+                        "arguments": {
+                            "mode": "wiki",
+                            "action": action,
+                            "root_uri": root.as_uri(),
+                            "wiki": wiki,
+                        },
+                    },
+                )
+                write_stdio(process, sessionless_message(message))
+                response = read_stdio(process)
+                assert not response["result"].get("isError"), response
+                return tool_json(response)
+
+            job = call(
+                1, repo, "ingest_submit",
+                {
+                    "url": "https://publisher.example/device.pdf",
+                    "publisher": "Example",
+                    "title": "Smoke device",
+                    "version": "1",
+                    "license": "Local use permitted",
+                    "rights_status": "permitted",
+                    "rights_evidence": "https://publisher.example/rights",
+                },
+            )
+            assert job["status"] == "queued", job
+            claim = call(2, linked, "ingest_claim", {})
+            assert claim["status"] == "claimed", claim
+            assert claim["job_id"] == job["job_id"]
+            assert call(3, repo, "ingest_claim", {})["status"] == "empty"
+            assert call(4, linked, "ingest_claim", {})["status"] == "empty"
+            assert call(5, repo, "ingest_status", {"job_id": job["job_id"]}) == claim
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
 
 
 def smoke_sessionless_stdio(binary: Path, legacy_schemas: dict[str, Any]) -> None:
@@ -774,6 +852,7 @@ def main() -> int:
     legacy_schemas = smoke_stdio(binary)
     for version in LEGACY_VERSIONS[1:]:
         assert smoke_stdio(binary, version) == legacy_schemas
+    smoke_wiki_ingestion(binary)
     smoke_sessionless_stdio(binary, legacy_schemas)
     smoke_http(binary, legacy_schemas)
     smoke_http_security(binary)

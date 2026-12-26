@@ -32,6 +32,18 @@ pub struct StatePaths {
     pub server_lock: PathBuf,
 }
 
+/// The expected generated job revision was replaced by another writer.
+#[derive(Debug)]
+pub struct JobRevisionConflict;
+
+impl std::fmt::Display for JobRevisionConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("generated job revision conflict")
+    }
+}
+
+impl std::error::Error for JobRevisionConflict {}
+
 pub struct StateStore {
     paths: StatePaths,
     shared: Arc<SharedDatabase>,
@@ -182,7 +194,7 @@ impl StateStore {
             .collect::<Result<Vec<_>>>()?;
         let mut txn = self.shared.environment.write_txn()?;
         if self.shared.records.get(&txn, key)? != Some(expected.as_slice()) {
-            bail!("generated job revision conflict");
+            return Err(JobRevisionConflict.into());
         }
         for (key, value) in encoded {
             self.shared.records.put(&mut txn, key, &value)?;
