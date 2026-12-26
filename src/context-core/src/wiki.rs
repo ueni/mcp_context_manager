@@ -1089,6 +1089,18 @@ pub(crate) fn resolve_source(store: &StateStore, reference: &Value) -> Result<Va
     )
 }
 
+fn claim_job(store: &StateStore, key: &str, job: &Value) -> Result<Option<Value>> {
+    let mut next = job.clone();
+    next["status"] = json!("claimed");
+    next["claimed_at"] = json!(now_iso()?);
+    next["attempt"] = json!(job["attempt"].as_u64().unwrap_or(0) + 1);
+    match store.compare_and_swap_json_batch(key, job, &next, &[]) {
+        Ok(()) => Ok(Some(next)),
+        Err(error) if error.is::<context_store::JobRevisionConflict>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// All networking/extraction is performed by the optional companion, never this server.
 pub(crate) fn admin(engine: &ProjectEngine, request: &ContextAdminRequest) -> Result<Value> {
     let existing = {
@@ -1111,11 +1123,11 @@ pub(crate) fn admin(engine: &ProjectEngine, request: &ContextAdminRequest) -> Re
             let mut status = hub.status()?;
             status["project_id"] = json!(engine.project_id());
             status["source_refresh"] = engine
-                .store
+                .wiki_store
                 .get_json("wiki:ingest_status")?
                 .unwrap_or(json!({"status":"queued"}));
             status["history"] = engine
-                .store
+                .wiki_store
                 .get_json("wiki:history_status")?
                 .unwrap_or(json!({}));
             Ok(status)
@@ -1173,16 +1185,8 @@ pub(crate) fn admin(engine: &ProjectEngine, request: &ContextAdminRequest) -> Re
                 if job["status"] != "queued" {
                     continue;
                 }
-                let mut next = job.clone();
-                next["status"] = json!("claimed");
-                next["claimed_at"] = json!(now_iso()?);
-                next["attempt"] = json!(job["attempt"].as_u64().unwrap_or(0) + 1);
-                if engine
-                    .store
-                    .compare_and_swap_json_batch(&key, &job, &next, &[])
-                    .is_ok()
-                {
-                    return Ok(next);
+                if let Some(claimed) = claim_job(&engine.wiki_store, &key, &job)? {
+                    return Ok(claimed);
                 }
             }
             Ok(json!({"status":"empty"}))
@@ -1199,7 +1203,7 @@ pub(crate) fn admin(engine: &ProjectEngine, request: &ContextAdminRequest) -> Re
             validate_wiki_page_id(id)?;
             let key = format!("wiki:job:{id}");
             let job = engine
-                .store
+                .wiki_store
                 .get_json(&key)?
                 .ok_or_else(|| anyhow!("ingestion job not found"))?;
             if request.action == "ingest_status" {
@@ -1222,7 +1226,7 @@ pub(crate) fn admin(engine: &ProjectEngine, request: &ContextAdminRequest) -> Re
                 let mut next = job.clone();
                 next["status"] = json!("queued");
                 engine
-                    .store
+                    .wiki_store
                     .compare_and_swap_json_batch(&key, &job, &next, &[])?;
                 return Ok(next);
             }
@@ -1247,7 +1251,7 @@ pub(crate) fn admin(engine: &ProjectEngine, request: &ContextAdminRequest) -> Re
                 next["status"] = json!("failed");
                 next["reason"] = json!(reason);
                 engine
-                    .store
+                    .wiki_store
                     .compare_and_swap_json_batch(&key, &job, &next, &[])?;
                 return Ok(next);
             }
@@ -1834,6 +1838,11 @@ mod tests {
         hub.refresh("main-checkout", 10).unwrap();
         hub.refresh("feature-checkout", 10).unwrap();
 
+        let request = serde_json::from_value(json!({"mode":"wiki","action":"status"})).unwrap();
+        let status = admin(&feature, &request).unwrap();
+        assert_eq!(status["source_refresh"]["status"], "ready");
+        assert!(status["history"]["limit"].is_number());
+
         let main_sources = shared
             .iter_json("wiki:source_current:md-")
             .unwrap()
@@ -1907,27 +1916,45 @@ mod tests {
     fn ingestion_requires_claim_hash_and_page_map_and_commits_atomically() {
         let fixture = tempdir().unwrap();
         let hub = Arc::new(WikiHub::new().unwrap());
-        let engine = engine(
-            &fixture.path().join("repo"),
-            &fixture.path().join("state"),
-            "alpha",
-            &hub,
-        );
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let mut engine =
+            ProjectEngine::build_with_state(&root, fixture.path().join("checkout-state"), "alpha")
+                .unwrap();
+        engine.wiki_store = Arc::new(StateStore::open(fixture.path().join("wiki-state")).unwrap());
+        engine.attach_wiki_hub(Arc::clone(&hub)).unwrap();
         let call = |action: &str, payload: Value| -> Result<Value> {
             let request =
                 serde_json::from_value(json!({"mode":"wiki","action":action,"wiki":payload}))?;
             admin(&engine, &request)
         };
         let job=call("ingest_submit",json!({"url":"https://publisher.example/device.pdf","publisher":"Example","title":"Quasar device","version":"1","license":"Local use permitted","rights_status":"permitted","rights_evidence":"https://publisher.example/rights"})).unwrap();
+        assert_eq!(job["status"], "queued");
+        let id = json!({"job_id":job["job_id"]});
+        assert_eq!(call("ingest_status", id.clone()).unwrap(), job);
         let claim = call("ingest_claim", json!({})).unwrap();
         assert_eq!(claim["job_id"], job["job_id"]);
         assert!(call("ingest_retry", json!({"job_id":job["job_id"]})).is_err());
+        assert_eq!(call("ingest_status", id.clone()).unwrap(), claim);
+        assert_eq!(call("ingest_claim", json!({})).unwrap()["status"], "empty");
+        let failed = call(
+            "ingest_fail",
+            json!({"job_id":job["job_id"],"attempt":claim["attempt"],"failure":"download_failed"}),
+        )
+        .unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(call("ingest_status", id.clone()).unwrap(), failed);
+        let retried = call("ingest_retry", id.clone()).unwrap();
+        assert_eq!(retried["status"], "queued");
+        assert_eq!(call("ingest_status", id.clone()).unwrap(), retried);
+        let claim = call("ingest_claim", json!({})).unwrap();
+        assert_eq!(claim["attempt"], 2);
         let text = "[PDF page 1]\nquasar voltage 3.3V\n[PDF page 2]\nquasar timeout 400ms\n";
         let mut payload = json!({"job_id":job["job_id"],"attempt":claim["attempt"],"text":text,"sha256":"bad","page_starts":[1,3]});
         assert!(call("ingest_import", payload.clone()).is_err());
         assert!(
             engine
-                .store
+                .wiki_store
                 .iter_json("wiki:source_current:ds-")
                 .unwrap()
                 .is_empty()
@@ -1938,6 +1965,8 @@ mod tests {
         payload["attempt"] = claim["attempt"].clone();
         let imported = call("ingest_import", payload).unwrap();
         assert_eq!(imported["status"], "imported");
+        assert_eq!(call("ingest_status", id).unwrap(), imported);
+        assert!(engine.store.iter_json("wiki:job:").unwrap().is_empty());
         let hits = hub.search("quasar voltage", None, 10, true).unwrap();
         assert!(
             hits.iter()
@@ -1954,6 +1983,19 @@ mod tests {
                 .unwrap()
                 .contains("quasar voltage")
         );
+    }
+
+    #[test]
+    fn ingestion_claim_reports_storage_errors_and_only_ignores_conflicts() {
+        let fixture = tempdir().unwrap();
+        let store = StateStore::open(fixture.path()).unwrap();
+        let job = json!({"status":"queued"});
+        let key = "wiki:job:test";
+        store.put_json(key, &job).unwrap();
+        assert!(claim_job(&store, key, &job).unwrap().is_some());
+        assert!(claim_job(&store, key, &job).unwrap().is_none());
+        let error = claim_job(&store, "", &job).unwrap_err();
+        assert_eq!(error.to_string(), "invalid state key");
     }
 
     #[test]
