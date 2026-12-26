@@ -36,7 +36,8 @@ debug, test, docs, security, and general repository tasks.
    `context_lookup(mode="search")`. Reuse a suitable current source when present.
    If it is absent, advise an external agent, job, or human to acquire it,
    verify local-use rights, normalize it to UTF-8 text, hash it, and stage it
-   under `reference-corpus/`; this MCP never fetches, converts PDFs, or runs OCR.
+   under `reference-corpus/`; the native server never downloads documents,
+   extracts PDFs, or runs OCR.
 11. Treat `@corpus/` paths as governed reference evidence. Read the compact
     source/version/licence/freshness provenance and prompt-injection signal,
     then use the pack's `more` id with `result_reference_resolve` when the
@@ -52,7 +53,8 @@ debug, test, docs, security, and general repository tasks.
     supports them. No client-native compaction hook is implied.
 14. Request supplied-URL datasheet jobs through `context_admin(mode="wiki")`.
     Run the optional companion outside the server with explicit publisher hosts
-    and rights evidence. The MCP server does not fetch or extract documents.
+    and rights evidence. The external worker downloads and extracts PDFs, then
+    submits normalized text through MCP; the server queues and validates jobs.
 
 Repository instructions alone cannot force a model to call a tool on every
 turn. The expected setup is to combine this file with the server instructions
@@ -78,6 +80,13 @@ For portable agent guidance, read
 ## Scope
 
 - Keep this repository focused on compact context management for coding agents.
+  Accepted scope includes shared wiki state and bounded pack evidence, persisted
+  bounded caches, the optional external PDF companion, and the optional external
+  terminal operator monitor. `contextd` is headless, with no browser/web UI,
+  downloader, PDF extractor, OCR, or model inference. See the
+  [threat model](doc/threat-model.md), [wiki validation](doc/wiki-validation.md),
+  and [migration limits](doc/cache-removal-validation.md).
+- Future feature work requires a source issue and a linked, reviewed pull request.
 - Do not turn it into a general agent, workflow runner, release system, or
   source mutation service.
 - Source files are read-only from the MCP server's point of view. Generated
