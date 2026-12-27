@@ -944,3 +944,177 @@ it("contains keyboard focus in mobile navigation and restores it on dismissal", 
   await user.click(await screen.findByRole("button", { name: "Close menu" }));
   await waitFor(() => expect(document.activeElement).toBe(trigger));
 });
+
+it("restores cache source and selection across reload and browser Back", async () => {
+  handler = (args) => {
+    if (args.mode === "state_browser" && !args.state_key)
+      return {
+        rows: [
+          {
+            key:
+              args.state_source === "memory" ? "Memory entry" : "Stored entry",
+            type: "lookup",
+            size_chars: 10,
+          },
+        ],
+      };
+    return mock(args);
+  };
+  let view = mount("#cache/a");
+  await screen.findByText("Stored entry");
+  fireEvent.change(screen.getByLabelText("Cache"), {
+    target: { value: "memory" },
+  });
+  await screen.findByText("Memory entry");
+  const memoryHash = location.hash;
+  expect(memoryHash).toBe("#cache/a?source=memory");
+  view.unmount();
+  view = mount(memoryHash);
+  await screen.findByText("Memory entry");
+  expect((screen.getByLabelText("Cache") as HTMLSelectElement).value).toBe(
+    "memory",
+  );
+  await userEvent.click(screen.getByRole("option", { name: /Memory entry/ }));
+  await screen.findByRole("heading", { name: "Memory entry" });
+  const readerHash = location.hash;
+  expect(readerHash).toContain("?source=memory");
+  view.unmount();
+  mount(readerHash);
+  await screen.findByRole("heading", { name: "Memory entry" });
+  expect((screen.getByLabelText("Cache") as HTMLSelectElement).value).toBe(
+    "memory",
+  );
+  act(() => history.back());
+  await screen.findByText("Select an entry to read it.");
+  expect(location.hash).toBe(memoryHash);
+  expect(screen.getByText("Memory entry")).toBeTruthy();
+  act(() => history.back());
+  await screen.findByText("Stored entry");
+  expect(location.hash).toBe("#cache/a");
+  expect((screen.getByLabelText("Cache") as HTMLSelectElement).value).toBe(
+    "stored",
+  );
+});
+
+it("restores wiki scope and cross-project reader across reload and browser Back", async () => {
+  handler = (args) => {
+    if (args.mode === "wiki_search")
+      return {
+        results: [
+          {
+            page_id: "own",
+            project_id: "a",
+            title: "Own page",
+            source_status: "current",
+          },
+          ...(args.wiki_scope === "all_authorized"
+            ? [
+                {
+                  page_id: "peer",
+                  project_id: "b",
+                  title: "Peer page",
+                  source_status: "current",
+                },
+              ]
+            : []),
+        ],
+      };
+    if (args.mode === "wiki_get")
+      return {
+        page: {
+          title: args.project_id === "b" ? "Peer page" : "Own page",
+          summary: "Details",
+        },
+      };
+    return mock(args);
+  };
+  let view = mount("#wiki/a");
+  await screen.findByText("Own page");
+  fireEvent.change(screen.getByLabelText("Scope"), {
+    target: { value: "all_authorized" },
+  });
+  await screen.findByText("Peer page");
+  const allHash = location.hash;
+  expect(allHash).toBe("#wiki/a?scope=all_authorized");
+  view.unmount();
+  view = mount(allHash);
+  await screen.findByText("Peer page");
+  expect((screen.getByLabelText("Scope") as HTMLSelectElement).value).toBe(
+    "all_authorized",
+  );
+  await userEvent.click(screen.getByRole("option", { name: /Peer page/ }));
+  await screen.findByRole("heading", { name: "Peer page" });
+  const readerHash = location.hash;
+  expect(readerHash).toContain("?scope=all_authorized");
+  view.unmount();
+  mount(readerHash);
+  await screen.findByRole("heading", { name: "Peer page" });
+  expect((screen.getByLabelText("Scope") as HTMLSelectElement).value).toBe(
+    "all_authorized",
+  );
+  expect(await screen.findByRole("option", { name: /Peer page/ })).toBeTruthy();
+  act(() => history.back());
+  await screen.findByText("Select an entry to read it.");
+  expect(location.hash).toBe(allHash);
+  expect(screen.getByText("Peer page")).toBeTruthy();
+  act(() => history.back());
+  await waitFor(() => expect(screen.queryByText("Peer page")).toBeNull());
+  expect(location.hash).toBe("#wiki/a");
+  expect((screen.getByLabelText("Scope") as HTMLSelectElement).value).toBe(
+    "selected_project",
+  );
+  await screen.findByText("Own page");
+  expect(screen.queryByText("Peer page")).toBeNull();
+});
+
+it("emits canonical metadata URLs for normalized dot segments", () => {
+  const publicBase = "https://Server.Example/a/..";
+  const authorizationServer = "https://Auth.Example/a/../issuer";
+  const result = setup({
+    ...fields,
+    reach: "network",
+    publicBase,
+    authorizationServer,
+  });
+  expect(setup({ ...fields, reach: "network" })["Environment file"]).toContain(
+    'MCP_HTTP_AUTHORIZATION_SERVERS="https://auth.example"',
+  );
+  expect(result["Environment file"]).toContain(
+    'MCP_HTTP_PUBLIC_BASE_URL="https://server.example"',
+  );
+  expect(result["Environment file"]).toContain(
+    'MCP_HTTP_AUTHORIZATION_SERVERS="https://auth.example/issuer"',
+  );
+  for (const output of [
+    "Environment file",
+    "systemd user unit",
+    "Docker Compose",
+  ] as const) {
+    expect(result[output]).toContain("https://server.example");
+    expect(result[output]).toContain("https://auth.example/issuer");
+    expect(result[output]).not.toContain("/a/..");
+  }
+  expect(() =>
+    setup({
+      ...fields,
+      reach: "network",
+      publicBase: "https://server.example/a/../path",
+    }),
+  ).toThrow();
+  for (const suffix of ["?", "#"]) {
+    expect(() =>
+      setup({
+        ...fields,
+        reach: "network",
+        publicBase: fields.publicBase + suffix,
+      }),
+    ).toThrow();
+    expect(() =>
+      setup({
+        ...fields,
+        reach: "network",
+        authorizationServer: fields.authorizationServer + suffix,
+      }),
+    ).toThrow();
+  }
+});

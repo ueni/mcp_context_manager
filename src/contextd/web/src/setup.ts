@@ -11,7 +11,7 @@ export function validHttps(value: string, originOnly: boolean) {
     const url = new URL(value);
     return (
       value === value.trim() &&
-      !/[\x00-\x20\x7f,]/.test(value) &&
+      !/[\x00-\x20\x7f,?#]/.test(value) &&
       url.protocol === "https:" &&
       !url.username &&
       !url.password &&
@@ -78,15 +78,23 @@ export function setup({
     (!validHttps(publicBase, true) || !validHttps(authorizationServer, false))
   )
     throw new Error("Enter valid HTTPS metadata URLs.");
+  const metadataOrigin = network ? new URL(publicBase).origin : "";
+  // An issuer supplied as a bare HTTPS origin need not acquire a trailing
+  // slash. Preserve that distinction while canonicalizing paths and authority.
+  const metadataAuthorizationServer = network
+    ? /^https:\/\/[^/\\]+$/i.test(authorizationServer)
+      ? new URL(authorizationServer).origin
+      : new URL(authorizationServer).href
+    : "";
   const networkHost = normalizedHost ?? "127.0.0.1";
   const hosts = ["localhost", "127.0.0.1", ...(network ? [networkHost] : [])];
   const origins = [
     ...hosts.map((host) => "http://" + host + originPort),
-    ...(network ? [new URL(publicBase).origin] : []),
+    ...(network ? [metadataOrigin] : []),
   ].join(",");
   const allowedHosts = [
     ...hosts.flatMap((h) => [h, h + ":" + port]),
-    ...(network ? [new URL(publicBase).host] : []),
+    ...(network ? [new URL(metadataOrigin).host] : []),
   ];
   const env = {
     MCP_TRANSPORT: "streamable-http",
@@ -101,8 +109,8 @@ export function setup({
       ? {
           MCP_HTTP_BEARER_TOKEN: "REPLACE_WITH_RANDOM_TOKEN",
           MCP_HTTP_ALLOWED_HOSTS: allowedHosts.join(","),
-          MCP_HTTP_PUBLIC_BASE_URL: publicBase,
-          MCP_HTTP_AUTHORIZATION_SERVERS: authorizationServer,
+          MCP_HTTP_PUBLIC_BASE_URL: metadataOrigin,
+          MCP_HTTP_AUTHORIZATION_SERVERS: metadataAuthorizationServer,
         }
       : {}),
   };

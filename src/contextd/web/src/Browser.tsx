@@ -196,6 +196,7 @@ export function Browser({
   api,
   id,
   entry,
+  browseMode,
   onEntry,
   onAuth,
   polling,
@@ -204,7 +205,8 @@ export function Browser({
   api: Api;
   id: string;
   entry: string;
-  onEntry: (id: string) => void;
+  browseMode: string | null;
+  onEntry: (id: string, mode?: string) => void;
   onAuth: () => void;
   polling: number | false;
 }) {
@@ -215,13 +217,21 @@ export function Browser({
   } catch {
     /* Invalid or empty link. */
   }
-  const [source, setSource] = useState(
-      selection.source === "memory" ? "memory" : "stored",
-    ),
-    [prefix, setPrefix] = useState(""),
+  // The hash is the source of truth for the list mode. Older cache links
+  // carried the source only inside the entry, so retain that fallback.
+  const source =
+    page === "cache" && (browseMode === "memory" || browseMode === "stored")
+      ? browseMode
+      : selection.source === "memory"
+        ? "memory"
+        : "stored";
+  const scope =
+    page === "wiki" && browseMode === "all_authorized"
+      ? "all_authorized"
+      : "selected_project";
+  const [prefix, setPrefix] = useState(""),
     [filter, setFilter] = useState(""),
     [sort, setSort] = useState("age"),
-    [scope, setScope] = useState("selected_project"),
     [query, setQuery] = useState(""),
     [search, setSearch] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
@@ -305,7 +315,7 @@ export function Browser({
   const selectedKey = entry ? JSON.stringify(baseSelection) : "";
   const selected = rows.find((r) => key(r) === selectedKey);
   const detail = useQuery({
-    queryKey: ["reader", page, id, entry],
+    queryKey: ["reader", page, id, source, entry],
     enabled: Boolean(
       entry && (page !== "tools" || selected || selection.kind === "resource"),
     ),
@@ -318,7 +328,7 @@ export function Browser({
       if (page === "cache")
         return api.admin("state_browser", {
           ...args,
-          state_source: selection.source === "memory" ? "memory" : "stored",
+          state_source: source,
           state_key: selection.key,
         });
       if (page === "wiki") {
@@ -344,10 +354,6 @@ export function Browser({
     },
   });
   useEffect(() => {
-    if (selection.source === "stored" || selection.source === "memory")
-      setSource(selection.source);
-  }, [selection.source]);
-  useEffect(() => {
     if (
       [list.error, detail.error, wikiStatus.error].some(
         (e) => e instanceof AuthenticationRequired,
@@ -368,8 +374,15 @@ export function Browser({
   }, [entry]);
   const selectedExpiry =
     typeof detail.data?.expired === "boolean" ? detail.data.expired : undefined;
-  const select = (value: string) => {
-    onEntry(value);
+  const select = (
+    value: string,
+    mode: string | undefined = page === "cache"
+      ? source
+      : page === "wiki"
+        ? scope
+        : undefined,
+  ) => {
+    onEntry(value, mode);
   };
   return (
     <>
@@ -394,8 +407,7 @@ export function Browser({
                 className="in"
                 value={source}
                 onChange={(e) => {
-                  setSource(e.target.value);
-                  select("");
+                  select("", e.target.value);
                 }}
               >
                 <option value="stored">Stored entries</option>
@@ -445,8 +457,7 @@ export function Browser({
                 className="in"
                 value={scope}
                 onChange={(e) => {
-                  setScope(e.target.value);
-                  select("");
+                  select("", e.target.value);
                 }}
               >
                 <option value="selected_project">This project</option>

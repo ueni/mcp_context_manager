@@ -44,7 +44,9 @@ const pages = {
 type Page = keyof typeof pages;
 const projectPages = ["project", "cache", "wiki"];
 function route() {
-  const [page, id, entry] = location.hash.slice(1).split("/");
+  const [path, query] = location.hash.slice(1).split("?", 2);
+  const [page, id, entry] = path.split("/");
+  const params = new URLSearchParams(query);
   const decode = (value: string | undefined) => {
     try {
       return decodeURIComponent(value || "");
@@ -56,10 +58,20 @@ function route() {
     page: Object.hasOwn(pages, page) ? (page as Page) : ("overview" as Page),
     id: decode(id) || "default",
     entry: decode(entry),
+    browseMode:
+      page === "cache"
+        ? params.get("source")
+        : page === "wiki"
+          ? params.get("scope")
+          : null,
   };
 }
-function href(page: Page, id = "default", entry = "") {
-  return `#${page}/${encodeURIComponent(id)}${entry ? "/" + encodeURIComponent(entry) : ""}`;
+function href(page: Page, id = "default", entry = "", browseMode?: string) {
+  const query =
+    browseMode && (page === "cache" || page === "wiki")
+      ? `?${page === "cache" ? "source" : "scope"}=${encodeURIComponent(browseMode)}`
+      : "";
+  return `#${page}/${encodeURIComponent(id)}${entry ? "/" + encodeURIComponent(entry) : ""}${query}`;
 }
 export function Technical({ value }: { value: unknown }) {
   return (
@@ -141,7 +153,7 @@ export function App() {
   const api = useMemo(() => new Api(token), [token]);
   const discovery = useMemo(() => new Discovery(api), [api]);
   const [current, setCurrent] = useState(route);
-  const { page, id, entry } = current;
+  const { page, id, entry, browseMode } = current;
   const [paused, setPaused] = useState(false);
   const [hidden, setHidden] = useState(document.hidden);
   const [online, setOnline] = useState(navigator.onLine);
@@ -806,8 +818,9 @@ export function App() {
               polling={polling}
               id={id}
               entry={entry}
-              onEntry={(entryId) => {
-                location.hash = href(page, id, entryId);
+              browseMode={browseMode}
+              onEntry={(entryId, mode) => {
+                location.hash = href(page, id, entryId, mode);
                 setCurrent(route());
               }}
               onAuth={() => setSignin(true)}
