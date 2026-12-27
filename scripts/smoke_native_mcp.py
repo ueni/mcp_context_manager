@@ -543,6 +543,7 @@ def smoke_http(binary: Path, legacy_schemas: dict[str, Any]) -> None:
     environment.update(
         {
             "HOST": "127.0.0.1",
+            "MCP_HTTP_WEB_UI": "1",
             "PORT": str(port),
             "MCP_CONTEXT_STATE_DIR": "/tmp/mcp-context-native-smoke-http",
             "MCP_HTTP_PUBLIC_BASE_URL": "https://context.example",
@@ -559,6 +560,30 @@ def smoke_http(binary: Path, legacy_schemas: dict[str, Any]) -> None:
         health = wait_for_health(port)
         assert health["status"] == "ok"
         assert health["native"] is True
+
+        origin = {"Origin": f"http://127.0.0.1:{port}"}
+        for path, content_type in (
+            ("/ui/", "text/html"),
+            ("/ui/app.js", "text/javascript"),
+            ("/ui/style.css", "text/css"),
+        ):
+            status, headers, body = raw_rest(port, "GET", path, headers=origin)
+            assert status == 200 and body
+            assert headers["content-type"].startswith(content_type)
+        status, diagnostics = rest_json(port, "GET", "/v1/diagnostics", headers=origin)
+        assert status == 200 and diagnostics["schema"] == "context_http.diagnostics.v1"
+        message = sessionless_message(request(901, "tools/call", {
+            "name": "context_admin", "arguments": {"mode": "projects", "max_entries": 1000}
+        }))
+        message["params"]["_meta"]["io.modelcontextprotocol/clientInfo"] = {
+            "name": "operator-ui", "version": "1.0"
+        }
+        status, headers, response = http_json(port, message, extra_headers={
+            **origin, "MCP-Protocol-Version": SESSIONLESS_VERSION,
+            "Mcp-Method": "tools/call", "Mcp-Name": "context_admin",
+        })
+        assert status == 200 and "mcp-session-id" not in headers
+        assert response is not None and isinstance(tool_json(response)["projects"], list)
 
         def exchange(message: dict[str, Any], expected_status: int) -> dict[str, Any]:
             meta = message["params"]["_meta"]

@@ -578,8 +578,13 @@ The optional Python/Poppler companion is outside the native runtime. It claims
 supplied publisher URLs, validates/pins public HTTPS addresses, revalidates
 redirects, bounds extraction, and submits text through the same public MCP
 contract. Raw PDFs remain in temporary worker staging. No downloader, extractor,
-OCR engine, browser/web UI, embedding dependency, or model inference runs in
-`contextd`. The optional terminal monitor (`monitor.py`) browses wiki and
+OCR engine, embedding dependency, or model inference runs in
+`contextd`. The server is headless by default. With `MCP_HTTP_WEB_UI=1`,
+HTTP serves embedded static assets at `/ui/` and bounded read-only configuration
+facts at `/v1/diagnostics` (schema `context_http.diagnostics.v1`). The browser
+uses sessionless MCP for project data and controls and generates setup snippets
+locally. Host and Origin checks apply to both routes, with static assets exempt
+from bearer authentication. The optional terminal monitor (`monitor.py`) browses wiki and
 generated state through MCP as an external operator client. These extensions
 remain within the context layer; see the [threat model](threat-model.md) for
 trust boundaries and residual risks. The [wiki validation](wiki-validation.md)

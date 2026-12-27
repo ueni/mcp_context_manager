@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context manager · Operator</title>
+<link rel="stylesheet" href="/ui/style.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header><h1>Context manager</h1><p>Operator console</p></header>
+<main>
+<section class="connection">
+<label for="token">Bearer token (if configured)</label>
+<input id="token" type="password" autocomplete="off">
+<button id="connect">Connect</button>
+<p id="connection" role="status">Connecting…</p>
+</section>
+<nav aria-label="Views">
+<button data-view="overview" aria-current="page">Overview</button>
+<button data-view="projects">Projects</button>
+<button data-view="control">Control</button>
+<button data-view="setup">Setup</button>
+</nav>
+<section id="overview">
+<h2>Overview</h2><div id="diagnostics" aria-live="polite">Loading…</div>
+</section>
+<section id="projects" hidden>
+<h2>Projects</h2><label for="project">Selected project</label>
+<select id="project"><option value="">Select a project</option></select>
+<p id="project-status" role="status">Loading…</p><div id="details"></div>
+</section>
+<section id="control" hidden>
+<h2>Control</h2><p id="control-project">Select a project in Projects.</p>
+<div class="actions">
+<button data-mode="warmup">Warm up</button>
+<button data-mode="index_refresh">Refresh index</button>
+<button data-mode="cache_prune">Prune caches</button>
+<button data-mode="wiki" data-action="refresh">Refresh wiki</button>
+</div>
+<h3>Global usage monitoring</h3><p id="usage" role="status">Loading…</p>
+<div class="actions">
+<button data-mode="monitor_usage" data-action="enable">Enable</button>
+<button data-mode="monitor_usage" data-action="disable">Disable</button>
+</div>
+<pre id="action-result" role="status"></pre>
+</section>
+<section id="setup" hidden>
+<h2>Setup</h2>
+<p>Enter absolute paths on the server. The generated examples assume the native executable is on your PATH and the local HTTP port is reachable.</p>
+<form id="setup-form" autocomplete="off">
+<label>Repository folder<input name="root" required placeholder="/home/user/source"></label>
+<label>Default repository<input name="repository" required placeholder="/home/user/source/project"></label>
+<label>Port<input name="port" required inputmode="numeric" value="8000"></label>
+<label>State folder<input name="state" required placeholder="/home/user/.local/state/context"></label>
+<button type="submit">Generate configuration</button>
+</form>
+<p id="setup-status" role="status"></p><div id="outputs"></div>
+</section>
+</main>
+</body></html>

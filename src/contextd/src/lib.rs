@@ -1,6 +1,7 @@
 //! Native MCP transport and process lifecycle.
 
 mod registry;
+mod web_ui;
 
 #[doc(hidden)]
 pub use registry::ProjectRegistry;
@@ -79,6 +80,8 @@ struct HttpState {
     registry: Arc<ProjectRegistry>,
     security: Arc<HttpSecurity>,
     mcp_sessions: Arc<LocalSessionManager>,
+    web_ui: bool,
+    loopback: bool,
 }
 
 #[derive(Debug)]
@@ -450,6 +453,8 @@ async fn run_http(registry: Arc<ProjectRegistry>) -> Result<()> {
         registry: Arc::clone(&registry),
         security: Arc::clone(&security),
         mcp_sessions: Arc::clone(&session_manager),
+        web_ui: env::var("MCP_HTTP_WEB_UI").as_deref() == Ok("1"),
+        loopback: address.ip().is_loopback(),
     };
     let app = Router::new()
         .route("/", get(root))
@@ -466,7 +471,13 @@ async fn run_http(registry: Arc<ProjectRegistry>) -> Result<()> {
         .route("/v1/mcp/tools", get(mcp_tools_http))
         .route("/v1/context/pack", post(context_pack_http))
         .route("/v1/context/references/{reference_id}", get(reference_http))
-        .route_service("/mcp", mcp)
+        .route_service("/mcp", mcp);
+    let app = if state.web_ui {
+        web_ui::routes(app)
+    } else {
+        app
+    };
+    let app = app
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, validate_http_request));
     let listener = tokio::net::TcpListener::bind(address).await?;
@@ -649,8 +660,13 @@ async fn validate_http_request(
         path.as_str(),
         "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp"
     );
+    if !state.web_ui && (path.starts_with("/ui/") || path == "/v1/diagnostics") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let is_static = state.web_ui && web_ui::asset(&path).is_some();
     if let Some(expected) = security.bearer_token.as_deref()
         && !is_metadata
+        && !is_static
     {
         let provided = request
             .headers()
