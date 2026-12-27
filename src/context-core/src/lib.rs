@@ -6332,6 +6332,7 @@ fn watcher_error_detail(error: &notify::Error) -> String {
         NotifyErrorKind::Generic(_) => "generic".to_owned(),
         NotifyErrorKind::InvalidConfig(_) => "invalid_config".to_owned(),
         NotifyErrorKind::MaxFilesWatch => "max_files_watch".to_owned(),
+        _ => "other".to_owned(),
     }
 }
 
@@ -9783,9 +9784,9 @@ mod tests {
 
         std::fs::write(root.path().join("anchor.md"), "changed evidence\n")
             .expect("change indexed source");
-        engine
-            .verify_foreground_freshness(None)
-            .expect("refresh index");
+        // Force the refresh: with a healthy watcher the foreground check relies on
+        // the file event, which may not have arrived yet.
+        engine.refresh_index(true).expect("refresh index");
         let stale_matrix: Value = serde_json::from_slice(
             &engine
                 .context_admin(&matrix_request)
