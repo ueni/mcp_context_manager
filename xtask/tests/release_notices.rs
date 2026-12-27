@@ -155,6 +155,17 @@ fn sbom_contains_real_release_components_and_is_deterministic() {
     ] {
         assert_eq!(component(&sbom, name)["scope"], "excluded", "{name}");
     }
+    let spin = component(&sbom, "tracing-core spin");
+    assert_eq!(spin["version"], "0.5.2");
+    assert_eq!(spin["scope"], "excluded");
+    let spin_licence = &spin["licenses"][0]["license"];
+    assert_eq!(spin_licence["id"], "MIT");
+    assert!(
+        spin_licence["text"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Permission is hereby granted")
+    );
     let serial = sbom["serialNumber"]
         .as_str()
         .unwrap()
@@ -253,4 +264,95 @@ fn notices_use_standard_text_when_source_omits_it() {
     );
     let index = entry["texts"][0].as_u64().unwrap() as usize;
     assert_eq!(report["texts"][index], "Standard MIT text\n");
+}
+
+#[test]
+fn attribution_only_files_require_and_preserve_standard_licence_text() {
+    for filename in ["COPYRIGHT", "NOTICE"] {
+        let fixture = Fixture::new();
+        fixture.populate("ISC", None);
+        let attribution = "Copyright 2026 Example\n";
+        fixture.write(
+            &format!("src/contextd/web/node_modules/react/{filename}"),
+            attribution,
+        );
+        let output = fixture.run(&["license-check"]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("react") && stderr.contains("missing licence text"),
+            "{stderr}"
+        );
+        let standard = "ISC licence terms fixture\n";
+        fixture.write("LICENSES/ISC.txt", standard);
+        success(fixture.run(&["license-check"]));
+        success(fixture.run(&["notices", "notices.txt"]));
+        let report = fixture.json("notices.json");
+        let entry = component(&report, "react");
+        assert_eq!(entry["copyright"], attribution.trim());
+        let texts = entry["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|index| {
+                report["texts"][index.as_u64().unwrap() as usize]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(texts, BTreeSet::from([attribution, standard]));
+    }
+}
+
+#[test]
+fn notices_preserve_real_licence_terms_and_copyright_holders() {
+    let fixture = Fixture::new();
+    fixture.populate("MIT", Some("Fixture MIT licence text\n"));
+    // Use the actual pinned package sources while keeping the npm fixture offline.
+    let manifest = fs::read_to_string(fixture.0.join("Cargo.toml")).unwrap();
+    fixture.write("Cargo.toml", format!("{manifest}\n[dependencies]\nfastdivide = '=0.4.2'\nutf8_iter = '=1.0.4'\nsync_wrapper = '=1.0.2'\ntracing-core = {{ version = '=0.1.36', default-features = false }}\n"));
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap(),
+    );
+    success(fixture.run(&["notices", "notices.txt"]));
+    success(fixture.run(&["sbom", "bom.json"]));
+    let report = fixture.json("notices.json");
+    let fastdivide = component(&report, "fastdivide");
+    let terms = fastdivide["texts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|index| {
+            report["texts"][index.as_u64().unwrap() as usize]
+                .as_str()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    for snippet in [
+        "Source code in this directory is available under the",
+        "Permission is hereby granted, free of charge",
+        "Permission is granted to anyone to use this software for any purpose",
+    ] {
+        assert!(
+            terms.iter().any(|text| text.contains(snippet)),
+            "missing fastdivide text: {snippet}"
+        );
+    }
+    assert_eq!(
+        component(&report, "utf8_iter")["copyright"],
+        "Copyright Mozilla Foundation"
+    );
+    assert_eq!(
+        component(&report, "sync_wrapper")["copyright"],
+        "Copyright 2020 Actyx AG"
+    );
+    let sbom = fixture.json("bom.json");
+    let spin = component(&sbom, "tracing-core spin");
+    assert_eq!(spin["scope"], "required");
+    assert_eq!(spin["version"], "0.5.2");
+    assert_eq!(component(&report, "tracing-core spin")["version"], "0.5.2");
 }

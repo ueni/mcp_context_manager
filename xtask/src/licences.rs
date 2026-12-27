@@ -39,7 +39,7 @@ struct Component {
 }
 
 impl Component {
-    fn bom(&self) -> Value {
+    fn bom(&self) -> Result<Value> {
         let mut value = json!({
             "type": if self.kind == "font" { "data" } else { "library" },
             "bom-ref": self.id, "name": self.name, "version": self.version,
@@ -48,10 +48,16 @@ impl Component {
         if self.id.starts_with("pkg:") && self.kind != "vendored" {
             value["purl"] = json!(self.id);
         }
-        if !self.licence.is_empty() {
+        if self.kind == "vendored" && self.name == "tracing-core spin" && !self.shipped {
+            // Retain the vendored licence in the SBOM even when the std feature
+            // excludes spin from the release notices.
+            let text = fs::read_to_string(self.source.join("LICENSE"))?;
+            value["licenses"] =
+                json!([{"license": {"id": self.licence, "text": {"content": text}}}]);
+        } else if !self.licence.is_empty() {
             value["licenses"] = json!([{"expression": self.licence}]);
         }
-        value
+        Ok(value)
     }
 
     fn approved(&self) -> Result<()> {
@@ -101,26 +107,32 @@ impl Component {
         if matches!(self.kind, "rust" | "npm" | "font") {
             files.extend(licence_files(&self.source)?);
         }
-        if files.is_empty() {
+        // An attribution-only file is part of the notices, but does not supply
+        // the licence terms needed to redistribute the package.
+        let has_licence = if matches!(self.kind, "rust" | "npm" | "font") {
+            files.iter().any(|path| !is_attribution_file(path))
+        } else {
+            !files.is_empty()
+        };
+        if !has_licence {
             // A dual-licensed package may be redistributed under one offered licence.
             // For a conjunction require the text of each licence instead.
             let standard = |token: &str| Path::new("LICENSES").join(format!("{token}.txt"));
             if self.licence.contains(" AND ") || self.licence.contains(" WITH ") {
                 files.extend(licence_tokens(&self.licence).map(standard));
-            } else if let Some(path) = licence_tokens(&self.licence)
-                .map(standard)
-                .find(|p| p.is_file())
-            {
+            } else {
+                let path = licence_tokens(&self.licence)
+                    .map(standard)
+                    .find(|p| p.is_file())
+                    .with_context(|| {
+                        format!(
+                            "missing licence text for {} {}: {}",
+                            self.name, self.version, self.licence
+                        )
+                    })?;
                 files.push(path);
             }
         }
-        ensure!(
-            !files.is_empty(),
-            "missing licence text for {} {}: {}",
-            self.name,
-            self.version,
-            self.licence
-        );
         files.sort();
         files.dedup();
         let mut texts = Vec::new();
@@ -146,6 +158,15 @@ fn licence_tokens(expression: &str) -> impl Iterator<Item = &str> {
         .filter(|token| !token.is_empty() && !matches!(*token, "AND" | "OR" | "WITH"))
 }
 
+fn is_attribution_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    name.starts_with("notice") || name.starts_with("copyright")
+}
+
 fn licence_files(source: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(source)
@@ -153,10 +174,16 @@ fn licence_files(source: &Path) -> Result<Vec<PathBuf>> {
     {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        // Crates such as fastdivide name the full texts MIT-LICENSE.txt and
+        // ZLIB-LICENSE.txt alongside a short LICENSE.txt summary.
         if entry.path().is_file()
-            && ["license", "licence", "notice", "copying", "copyright"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
+            && (is_attribution_file(&entry.path())
+                || ["license", "licence", "copying"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                || name
+                    .split(['-', '_', '.'])
+                    .any(|part| matches!(part, "license" | "licence" | "copying")))
         {
             files.push(entry.path());
         }
@@ -181,7 +208,7 @@ fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
 }
 
-fn shipped_rust(target: &str) -> Result<BTreeSet<(String, String)>> {
+fn shipped_rust(target: &str) -> Result<BTreeSet<(String, String, bool)>> {
     // Cargo metadata resolves workspace and dev features together. Cargo tree
     // selects the actual binary's normal dependencies for each release target.
     let output = Command::new("cargo")
@@ -197,7 +224,7 @@ fn shipped_rust(target: &str) -> Result<BTreeSet<(String, String)>> {
             "--prefix",
             "none",
             "--format",
-            "{p}",
+            "{p}|{f}",
         ])
         .output()
         .context("run cargo tree")?;
@@ -209,13 +236,18 @@ fn shipped_rust(target: &str) -> Result<BTreeSet<(String, String)>> {
     String::from_utf8(output.stdout)?
         .lines()
         .map(|line| {
-            let mut words = line.split_whitespace();
+            let (package, features) = line
+                .split_once('|')
+                .context("cargo tree package features")?;
+            let mut words = package.split_whitespace();
             let name = words.next().context("cargo tree package name")?;
             let version = words
                 .next()
                 .and_then(|word| word.strip_prefix('v'))
                 .context("cargo tree package version")?;
-            Ok((name.to_owned(), version.to_owned()))
+            let features = features.strip_suffix(" (*)").unwrap_or(features);
+            let std = features.split(',').any(|feature| feature == "std");
+            Ok((name.to_owned(), version.to_owned(), std))
         })
         .collect()
 }
@@ -296,7 +328,9 @@ fn rust_components() -> Result<(Vec<Component>, Vec<Value>)> {
         );
         let component = Component {
             id: ids[&id].clone(),
-            shipped: shipped.contains(&(name.clone(), string(p, "version"))),
+            shipped: shipped.iter().any(|(package, version, _)| {
+                package == &name && Some(version.as_str()) == p["version"].as_str()
+            }),
             name,
             version: string(p, "version"),
             licence: string(p, "license").replace('/', " OR "),
@@ -306,15 +340,17 @@ fn rust_components() -> Result<(Vec<Component>, Vec<Value>)> {
             attribution,
         };
         if component.shipped {
-            components.extend(vendored_components(&component)?);
+            let spin_shipped =
+                shipped.contains(&(component.name.clone(), component.version.clone(), false));
+            components.extend(vendored_components(&component, spin_shipped)?);
         }
         components.push(component);
     }
     Ok((components, dependencies))
 }
 
-fn vendored_components(parent: &Component) -> Result<Vec<Component>> {
-    // These sources are compiled into the parent crate. rust-stemmers/test_data
+fn vendored_components(parent: &Component, spin_shipped: bool) -> Result<Vec<Component>> {
+    // These sources are compiled into the parent crate when their features apply. rust-stemmers/test_data
     // is GPL-3.0 test data and is never compiled into the program.
     let (name, licence, directory, version, files): (&str, &str, &str, String, Vec<&str>) =
         match parent.name.as_str() {
@@ -376,13 +412,22 @@ fn vendored_components(parent: &Component) -> Result<Vec<Component>> {
                     .to_owned(),
                 vec!["LICENSE"],
             ),
-            "tracing-core" => (
-                "tracing-core spin",
-                "MIT",
-                "src/spin",
-                parent.version.clone(),
-                vec!["LICENSE"],
-            ),
+            "tracing-core" => {
+                let lib = fs::read_to_string(parent.source.join("src/lib.rs"))?;
+                let version = lib
+                    .lines()
+                    .find_map(|line| line.strip_prefix("// Trimmed-down vendored version of spin "))
+                    .and_then(|line| line.split_whitespace().next())
+                    .context("vendored spin version")?
+                    .to_owned();
+                (
+                    "tracing-core spin",
+                    "MIT",
+                    "src/spin",
+                    version,
+                    vec!["LICENSE"],
+                )
+            }
             "rust-stemmers" => (
                 "rust-stemmers algorithms",
                 "BSD-3-Clause",
@@ -399,7 +444,7 @@ fn vendored_components(parent: &Component) -> Result<Vec<Component>> {
         version,
         licence: licence.into(),
         kind: "vendored",
-        shipped: true,
+        shipped: parent.name != "tracing-core" || spin_shipped,
         files: files.into_iter().map(|file| source.join(file)).collect(),
         source,
         attribution: parent.attribution.clone(),
@@ -543,7 +588,10 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub(super) fn generate_sbom(output: Option<&str>) -> Result<()> {
     let (components, dependencies) = inventory()?;
-    let components = components.iter().map(Component::bom).collect::<Vec<_>>();
+    let components = components
+        .iter()
+        .map(Component::bom)
+        .collect::<Result<Vec<_>>>()?;
     let mut serial = Sha256::digest(serde_json::to_vec(&(&components, &dependencies))?);
     serial[6] = (serial[6] & 0x0f) | 0x80; // UUID version 8, deterministic custom hash.
     serial[8] = (serial[8] & 0x3f) | 0x80;
@@ -588,6 +636,51 @@ fn prepare_npm_sources() -> Result<()> {
     Ok(())
 }
 
+fn copyright_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.lines().filter_map(|line| {
+        let line = line.trim().trim_start_matches(['*', '/']).trim();
+        if let Some(holder) = line
+            .strip_prefix("<p><b>Copyright:</b> ")
+            .and_then(|line| line.strip_suffix("</p>"))
+        {
+            return Some(format!("Copyright: {holder}"));
+        }
+        let lower = line.to_ascii_lowercase();
+        let holder = lower
+            .strip_prefix("copyright ")
+            .or_else(|| lower.strip_prefix("copyright: "))?;
+        // Exclude template placeholders and references to copyright in licence
+        // conditions, while accepting holder names without dates or symbols.
+        if holder.contains("<copyright holders>")
+            || holder
+                .trim_start_matches("(c)")
+                .trim_start()
+                .starts_with(['<', '[', '{'])
+            || [
+                "notice",
+                "holder",
+                "holders",
+                "license",
+                "assignment",
+                "protection",
+                "and",
+                "in",
+                "of",
+                "law",
+                "statement",
+                "is",
+                "to",
+                "owner",
+            ]
+            .iter()
+            .any(|word| holder.split(|c: char| !c.is_ascii_alphabetic()).next() == Some(*word))
+        {
+            return None;
+        }
+        Some(line.to_owned())
+    })
+}
+
 fn notices(components: &[Component]) -> Result<(String, Value)> {
     let mut texts = Vec::<String>::new();
     let mut entries = Vec::new();
@@ -605,27 +698,7 @@ fn notices(components: &[Component]) -> Result<(String, Value)> {
             .texts()
             .with_context(|| format!("licence text for {}", component.name))?
         {
-            copyright.extend(
-                text.lines()
-                    .filter(|line| {
-                        let lower = line.to_ascii_lowercase();
-                        lower.trim_start().starts_with("copyright ")
-                            && (lower.contains("(c)")
-                                || lower.contains('©')
-                                || lower.chars().any(|c| c.is_ascii_digit()))
-                            && !lower.contains("<copyright holders>")
-                            || lower.contains("<b>copyright:</b>")
-                    })
-                    .map(str::trim)
-                    .map(|line| {
-                        line.strip_prefix("<p><b>Copyright:</b> ")
-                            .and_then(|line| line.strip_suffix("</p>"))
-                            .map_or_else(
-                                || line.to_owned(),
-                                |holder| format!("Copyright: {holder}"),
-                            )
-                    }),
-            );
+            copyright.extend(copyright_lines(&text));
             let index = texts
                 .iter()
                 .position(|existing| existing == &text)
@@ -634,6 +707,13 @@ fn notices(components: &[Component]) -> Result<(String, Value)> {
                     texts.len() - 1
                 });
             references.push(index);
+        }
+        // sync_wrapper's explicit copyright appears in its library source header.
+        if component.kind == "rust" && component.name == "sync_wrapper" {
+            let source = fs::read_to_string(component.source.join("src/lib.rs"))?;
+            if let Some((header, _)) = source.split_once("*/") {
+                copyright.extend(copyright_lines(header));
+            }
         }
         let copyright = if copyright.is_empty() {
             let attribution = if matches!(component.kind, "npm" | "font") {

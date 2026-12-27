@@ -714,7 +714,10 @@ the SBOM with `scope: excluded`.
 Vendored LMDB, Unicode tables, zstd, spin and stemming algorithms have their own
 entries, as do the Rust standard library and musl 1.2.5 (the pinned Rust target's
 static libc). Vendored code without an independent version uses its containing
-package version. The musl copyright file in `LICENSES/` is from the upstream
+package version. Tracing-core's vendored spin 0.5.2 is compiled only when its `std`
+feature is disabled. Both release dependency trees enable `std`, so spin has
+`scope: excluded` and its full MIT text is retained in the SBOM.
+The musl copyright file in `LICENSES/` is from the upstream
 [1.2.5 COPYRIGHT](https://github.com/ifduyue/musl/blob/v1.2.5/COPYRIGHT).
 Alpine base image packages are outside the SBOM scope.
 
@@ -728,9 +731,10 @@ cargo xtask notices dist/THIRD-PARTY.txt
 ```
 
 Notices are emitted as text and JSON, with a component index and shared full-text
-table. The generator reads source licence and copyright files, falls back to
-standard texts in `LICENSES/` if necessary, and fails with the package name when
-no approved expression or text is available. The CMake release targets generate
+table. The generator preserves source notices and copyright attribution, including
+known source-header notices. Attribution files without licence terms require a
+source licence file or a standard text from `LICENSES/`. The generator fails with
+the package name when no approved expression or licence text is available. The CMake release targets generate
 the files before building the binary. Cargo's build script copies them into its
 output directory when `MCP_NOTICES_FILE` points to the generated text file; the
 binary embeds both files. `--licenses` prints the text and the operator Licences
