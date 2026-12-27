@@ -30,3 +30,6 @@ dt { font-weight: 600; }
 dd { margin: 0; overflow-wrap: anywhere; }
 dt { overflow-wrap: anywhere; }
 summary { cursor: pointer; margin-top: .75rem; color: var(--accent); }
+#browse-options { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: 1rem; }
+table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+th, td { padding: .35rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }

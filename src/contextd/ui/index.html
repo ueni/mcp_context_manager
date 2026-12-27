@@ -20,6 +20,7 @@
 <button data-view="overview" aria-current="page">Overview</button>
 <button data-view="projects">Projects</button>
 <button data-view="control">Control</button>
+<button data-view="browse">Browse</button>
 <button data-view="setup">Setup</button>
 </nav>
 <section id="overview">
@@ -45,6 +46,17 @@
 <button data-mode="monitor_usage" data-action="disable">Disable</button>
 </div>
 <pre id="action-result" role="status"></pre>
+</section>
+<section id="browse" hidden>
+<h2>Browse</h2><p id="browse-project"></p>
+<div class="actions">
+<button data-browse="cache">Cache</button>
+<button data-browse="wiki">Wiki</button>
+<button data-browse="tools">Tools</button>
+</div>
+<div id="browse-options"></div>
+<div id="browse-list" aria-live="polite"></div>
+<div id="browse-detail" aria-live="polite"></div>
 </section>
 <section id="setup" hidden>
 <h2>Setup</h2>

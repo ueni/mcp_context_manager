@@ -92,17 +92,22 @@ function operatorDocument() {
         focus(options) { this.focusOptions = options; document.activeElement = this; }
     }
     const ids = Object.fromEntries(["diagnostics", "connection", "project", "catalogue-status", "project-status",
-        "details", "control-project", "connect", "token", "usage", "setup-form", "overview", "projects", "control", "setup"]
+        "details", "control-project", "connect", "token", "usage", "setup-form", "overview", "projects", "control", "setup", "browse", "browse-project", "browse-options", "browse-list", "browse-detail"]
         .map(id => [id, new Element(id === "project" ? "select" : "div")]));
-    const views = ["overview", "projects", "control", "setup"].map(view => {
+    const views = ["overview", "projects", "control", "setup", "browse"].map(view => {
         const button = new Element("button");
         button.dataset.view = view;
         return button;
     });
+    const browseViews = ["cache", "wiki", "tools"].map(view => {
+        const button = new Element("button");
+        button.dataset.browse = view;
+        return button;
+    });
     document.createElement = tag => new Element(tag);
     document.getElementById = id => ids[id];
-    document.querySelectorAll = selector => selector === "[data-view]" ? views : [];
-    return {document, ids, navigate: view => views.find(button => button.dataset.view === view).events.click()};
+    document.querySelectorAll = selector => selector === "[data-view]" ? views : selector === "[data-browse]" ? browseViews : [];
+    return {document, ids, navigate: view => views.find(button => button.dataset.view === view).events.click(), browse: view => browseViews.find(button => button.dataset.browse === view).events.click()};
 }
 
 test("catalogue failure preserves navigation, health, diagnostics, project data and controls", async t => {
@@ -190,4 +195,105 @@ test("assets only load local files and forbid executable markup", () => {
         assert.doesNotMatch(content, /(?:fetch|importScripts)\s*\(\s*["'](?:https?:)?\/\//i);
         assert.doesNotMatch(content, /(?:src|href)\s*=\s*["'](?:https?:)?\/\/|url\s*\(\s*["']?(?:https?:)?\/\/|@import/i);
     }
+});
+
+test("issue59 browse cache renders hostile previews and expiry as text", () => {
+    const {renderCache, renderEntry} = require(path.join(ui, "app.js"));
+    const {ids} = operatorDocument();
+    const hostile = '<img src=x onerror=alert(1)>';
+    renderCache(ids.details, {truncated: true, rows: [{key: hostile, type: "lookup", preview: hostile, size_chars: 20}]}, () => {});
+    assert.match(ids.details.textContent, /List truncated/);
+    assert.ok(ids.details.textContent.includes(hostile));
+    assert.equal(ids.details.querySelectorAll("img").length, 0);
+    renderEntry(ids.details, {found: false});
+    assert.match(ids.details.textContent, /expired/);
+    renderEntry(ids.details, {found: true, value: hostile.repeat(2000)});
+    assert.match(ids.details.textContent, /Display truncated/);
+});
+
+test("issue59 wiki displays untrusted page and warning as text", () => {
+    const {renderWiki, renderWikiPage} = require(path.join(ui, "app.js"));
+    const {ids} = operatorDocument();
+    const hostile = '<script>alert(1)</script>';
+    renderWiki(ids.details, {truncated: true, results: [{title: hostile, project_id: hostile}]}, () => {});
+    const reference = {kind: "wiki_source", project_id: "owner", source_id: "source", sha256: "hash"};
+    let opened;
+    renderWikiPage(ids.details, {page: {title: hostile, prompt_injection_signals: {detected: true},
+        claims: [{text: hostile, citations: [{source_id: "source", location: {start_line: 2, end_line: 4}}]}],
+        sources: [{id: "source", sha256: "hash"}]}, citation_references: [{id: "source", reference}],
+        history: [{revision: "older"}]}, value => { opened = value; });
+    ids.details.querySelectorAll("button").find(button => button.textContent.includes("Open citation")).events.click();
+    assert.deepEqual(opened, {...reference, start_line: 2, end_line: 4});
+    assert.match(ids.details.textContent, /older/);
+    assert.ok(ids.details.textContent.includes(hostile));
+    assert.match(ids.details.textContent, /List truncated/);
+    assert.match(ids.details.textContent, /Warning: prompt-injection/);
+    assert.equal(ids.details.querySelectorAll("script").length, 0);
+});
+
+test("issue59 tool tables cover nested optional and enumerated fields", () => {
+    const {renderTools, parameterRows} = require(path.join(ui, "app.js"));
+    const {ids} = operatorDocument();
+    const hostile = '<svg onload=alert(1)>';
+    const schema = {type: "object", required: ["outer"], properties: {
+        outer: {type: "object", properties: {choice: {type: "string", enum: [hostile, "safe"], default: "safe"}}},
+        nullable: {anyOf: [{type: "integer"}, {type: "null"}], default: null}
+    }};
+    assert.deepEqual(parameterRows(schema), [["outer", "object", "Yes", "—", "—"],
+        ["outer.choice", "string", "No", '"safe"', JSON.stringify([hostile, "safe"])], ["nullable", "integer | null", "No", "null", "—"]]);
+    renderTools(ids.details, {tools: [{name: hostile, description: hostile, inputSchema: schema}]}, {resources: [{name: hostile, uri: hostile}], nextCursor: "more"}, () => {});
+    assert.ok(ids.details.textContent.includes(hostile));
+    assert.match(ids.details.textContent, /List truncated/);
+    assert.equal(ids.details.querySelectorAll("svg").length, 0);
+    assert.equal(ids.details.querySelectorAll("td").length, 15);
+});
+
+test("issue59 browse uses selected project and loads entries and resources on demand", async t => {
+    const {document, ids, navigate, browse} = operatorDocument();
+    const calls = [];
+    t.mock.method(globalThis, "setInterval", () => {});
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+        const reply = data => ({ok: true, json: async () => data});
+        if (url === "/healthz") return reply({status: "ok", version: "1"});
+        if (url === "/v1/diagnostics") return reply({bind_loopback: true, default_repository_present: true});
+        const message = JSON.parse(options.body);
+        calls.push(message);
+        assert.equal(options.headers["Mcp-Method"], message.method);
+        if (message.method === "tools/list") return reply({result: {tools: []}});
+        if (message.method === "resources/list") return reply({result: {resources: [{uri: "repo://summary", name: "Summary"}]}});
+        if (message.method === "resources/read") return reply({result: {contents: [{text: "resource body"}]}});
+        const args = message.params.arguments;
+        let data = {};
+        if (args.mode === "projects") data = {projects: [{project_id: "one", name: "One"}]};
+        if (args.mode === "wiki") data = {generation: 2, chunk_count: 3, source_refresh: {status: "ready"}};
+        if (args.mode === "wiki_search") data = {results: [{page_id: "topic", title: "Wiki topic", project_id: "owner"}]};
+        if (args.mode === "wiki_get") data = {page: {title: "Opened wiki page"}};
+        if (args.mode === "state_browser") {
+            assert.equal(args.project_id, "one");
+            assert.equal(args.state_source, "stored");
+            data = args.state_key ? {found: false} : {rows: [{key: "pack:example", size_chars: 12}]};
+        }
+        return reply({result: {content: [{text: JSON.stringify(data)}]}});
+    });
+    await start(document);
+    ids.project.value = "project:one";
+    await ids.project.events.change({target: ids.project});
+    await navigate("browse");
+    assert.match(ids["browse-list"].textContent, /pack:example/);
+    assert.ok(!calls.some(call => call.params.arguments?.state_key));
+    await ids["browse-list"].querySelector("button").events.click();
+    assert.match(ids["browse-detail"].textContent, /expired/);
+    await browse("wiki");
+    assert.match(ids["browse-options"].textContent, /ready/);
+    const scope = ids["browse-options"].querySelector("select");
+    scope.value = "all_authorized";
+    await scope.events.change();
+    assert.ok(calls.some(call => call.params.arguments?.wiki_scope === "all_authorized" && call.params.arguments.project_id === "one"));
+    await ids["browse-list"].querySelector("button").events.click();
+    assert.ok(calls.some(call => call.params.arguments?.mode === "wiki_get" && call.params.arguments.project_id === "owner"));
+    assert.match(ids["browse-detail"].textContent, /Opened wiki page/);
+    await browse("tools");
+    assert.ok(!calls.some(call => call.method === "resources/read"));
+    await ids["browse-list"].querySelector("button").events.click();
+    assert.match(ids["browse-detail"].textContent, /resource body/);
 });

@@ -436,6 +436,18 @@ impl WikiHub {
         limit: usize,
         for_pack: bool,
     ) -> Result<Vec<Value>> {
+        self.search_for_checkout_bounded(query, owner, requesting_project, limit, for_pack)
+            .map(|(rows, _)| rows)
+    }
+
+    pub fn search_for_checkout_bounded(
+        &self,
+        query: &str,
+        owner: Option<&str>,
+        requesting_project: Option<&str>,
+        limit: usize,
+        for_pack: bool,
+    ) -> Result<(Vec<Value>, bool)> {
         if limit == 0 || limit > 100 {
             bail!("wiki search limit must be in 1..=100");
         }
@@ -463,7 +475,12 @@ impl WikiHub {
             .transpose()?;
         let mut result = Vec::new();
         let mut wire_bytes = 0usize;
-        for hit in snapshot.index.search(query, owner, (limit * 8).min(256))? {
+        let candidate_limit = (limit * 8).min(256);
+        let hits = snapshot
+            .index
+            .search(query, owner, candidate_limit + usize::from(!for_pack))?;
+        let mut truncated = hits.len() > candidate_limit;
+        for hit in hits.into_iter().take(candidate_limit) {
             let Some(project) = projects.get(&hit.project_id) else {
                 continue;
             };
@@ -527,16 +544,22 @@ impl WikiHub {
                 "source_count":page["sources"].as_array().map_or(0,Vec::len), "sources":compact_sources(page), "reference":reference,
                 "prompt_injection_signals":page["prompt_injection_signals"],
             }));
+            if result.len() > limit {
+                result.pop();
+                truncated = true;
+                break;
+            }
             wire_bytes += serde_json::to_vec(result.last().expect("added row"))?.len();
             if wire_bytes > 32_000 {
                 result.pop();
+                truncated = true;
                 break;
             }
-            if result.len() == limit {
+            if for_pack && result.len() == limit {
                 break;
             }
         }
-        Ok(result)
+        Ok((result, truncated))
     }
 
     pub fn status(&self) -> Result<Value> {
@@ -797,11 +820,7 @@ fn refresh_project_sources(project: &Project, history_limit: usize) -> Result<()
         put_source(&project.store, &source)?;
     }
     for (path, text) in index.markdown_documents() {
-        let id = format!(
-            "md-{}-{}",
-            &sha256_text(&project.owner)[..12],
-            &sha256_text(&format!("{}:{path}", project.owner))[..24]
-        );
+        let id = markdown_source_id(&project.owner, path);
         seen.insert(id.clone());
         let (text, _, _) = sanitize_text(text);
         let source = json!({"source_id":id,"kind":"markdown","title":path,"text":text,
@@ -935,6 +954,14 @@ fn run_git(
     Ok(
         String::from_utf8_lossy(&reader.join().map_err(|_| anyhow!("git reader failed"))??)
             .into_owned(),
+    )
+}
+
+pub(crate) fn markdown_source_id(owner: &str, path: &str) -> String {
+    format!(
+        "md-{}-{}",
+        &sha256_text(owner)[..12],
+        &sha256_text(&format!("{owner}:{path}"))[..24]
     )
 }
 
@@ -1526,6 +1553,11 @@ mod tests {
         let peer_hit = hub
             .search_for_checkout("quasarwiki", None, Some("peer"), 10, false)
             .unwrap();
+        let (bounded, truncated) = hub
+            .search_for_checkout_bounded("quasarwiki", None, Some("peer"), 1, false)
+            .unwrap();
+        assert_eq!(bounded.len(), 1);
+        assert!(truncated);
         assert!(peer_hit.iter().any(|hit| hit["project_id"] == "peer"));
         source
             .freshness
