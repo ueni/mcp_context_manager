@@ -119,6 +119,7 @@ beforeEach(() => {
       if (headers.get("Authorization") === "Bearer secret")
         authenticated = true;
       if (unauthorized && !authenticated) return reply({}, 401);
+      if (path === "/ui/THIRD-PARTY.json") return reply({}, 404);
       if (path === "/healthz") return reply({ status: "ok" });
       if (path === "/v1/diagnostics")
         return reply({
@@ -622,6 +623,7 @@ for (const [page, title] of [
   ["wiki/a", "Wiki"],
   ["tools/a", "Tools"],
   ["setup/default", "Setup"],
+  ["licences/default", "Licences"],
 ]) {
   it(`has no axe violations on ${page} in either theme`, async () => {
     mount("#" + page);

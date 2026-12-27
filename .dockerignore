@@ -13,3 +13,5 @@
 venv
 build
 wheelhouse
+
+**/node_modules

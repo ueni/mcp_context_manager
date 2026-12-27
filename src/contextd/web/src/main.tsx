@@ -32,11 +32,13 @@ import {
 import { measurement, number, pruneResult, size, watcherState } from "./format";
 import { SetupPage } from "./SetupPage";
 import { Browser } from "./Browser";
+import { LicencesPage } from "./LicencesPage";
 
 const pages = {
   overview: "Overview",
   tools: "Tools",
   setup: "Setup",
+  licences: "Licences",
   project: "Status",
   cache: "Cache",
   wiki: "Wiki",
@@ -437,7 +439,7 @@ export function App() {
       <div className="brand">[·] Context Manager</div>
       <nav aria-label="Server">
         <h3>Server</h3>
-        {(["overview", "tools", "setup"] as Page[]).map((p) => (
+        {(["overview", "tools", "setup", "licences"] as Page[]).map((p) => (
           <a
             key={p}
             href={href(p, id)}
@@ -801,6 +803,7 @@ export function App() {
               )}
             </>
           )}
+          {page === "licences" && <LicencesPage />}
           {page === "setup" && (
             <SetupPage
               entry={entry}

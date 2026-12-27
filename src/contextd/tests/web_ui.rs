@@ -176,6 +176,7 @@ fn web_ui_http() {
                 "js" => "text/javascript; charset=utf-8",
                 "css" => "text/css; charset=utf-8",
                 "txt" => "text/plain; charset=utf-8",
+                "json" => "application/json",
                 "woff2" => "font/woff2",
                 other => panic!("unexpected build asset type: {other}"),
             };
@@ -209,6 +210,27 @@ fn web_ui_http() {
                 request(port, path, &host, "Origin: https://rejected.example\r\n")
                     .starts_with("HTTP/1.1 403")
             );
+        }
+        for extension in ["txt", "json"] {
+            let response = request_bytes(port, &format!("/ui/THIRD-PARTY.{extension}"), &host, "");
+            if let Some(path) = option_env!("MCP_NOTICES_FILE") {
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+                let boundary = response
+                    .windows(4)
+                    .position(|bytes| bytes == b"\r\n\r\n")
+                    .unwrap();
+                assert_eq!(
+                    &response[boundary + 4..],
+                    std::fs::read(if extension == "txt" {
+                        std::path::PathBuf::from(path)
+                    } else {
+                        std::path::Path::new(path).with_extension(extension)
+                    })
+                    .unwrap()
+                );
+            } else {
+                assert!(response.starts_with(b"HTTP/1.1 404"));
+            }
         }
         if auth {
             assert!(request(port, "/v1/diagnostics", &host, "").starts_with("HTTP/1.1 401"));

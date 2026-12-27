@@ -1,4 +1,4 @@
-use super::{HttpState, SERVER_VERSION};
+use super::{HttpState, LICENCE_NOTICES, LICENCE_NOTICES_JSON, SERVER_VERSION};
 use axum::{
     Json, Router,
     extract::State,
@@ -29,7 +29,9 @@ pub(super) fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/ui/app.js" => embedded!("app.js", "text/javascript; charset=utf-8"),
         "/ui/theme.js" => embedded!("theme.js", "text/javascript; charset=utf-8"),
         "/ui/index.css" => embedded!("index.css", "text/css; charset=utf-8"),
-        "/ui/THIRD-PARTY.txt" => embedded!("THIRD-PARTY.txt", "text/plain; charset=utf-8"),
+        "/ui/bundled-packages.json" => embedded!("bundled-packages.json", "application/json"),
+        "/ui/THIRD-PARTY.txt" => Some(("text/plain; charset=utf-8", LICENCE_NOTICES.as_bytes())),
+        "/ui/THIRD-PARTY.json" => Some(("application/json", LICENCE_NOTICES_JSON)),
         "/ui/ibm-plex-mono-latin-400-normal.woff2" => {
             embedded!("ibm-plex-mono-latin-400-normal.woff2", "font/woff2")
         }
@@ -44,7 +46,9 @@ pub(super) fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
 }
 
 async fn static_asset(uri: Uri) -> Response {
-    let Some((content_type, body)) = asset(uri.path()) else {
+    // Keep the notice URLs classified as static even when a Cargo build
+    // has no notices, so the operator can detect their absence before sign-in.
+    let Some((content_type, body)) = asset(uri.path()).filter(|(_, body)| !body.is_empty()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // The pinned React Aria version inserts two constant interaction stylesheets.
