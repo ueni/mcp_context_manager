@@ -119,8 +119,9 @@ Agents add structured claims and consolidate revisioned pages; the native server
 stores and searches generated state while repository sources remain read-only.
 The shared wiki, bounded automatic wiki evidence in packs, persisted bounded
 caches, optional PDF companion and optional terminal monitor are accepted
-extensions of the context layer. `contextd` remains headless, with no browser
-or web UI, network download, PDF extraction, OCR or model inference. The
+extensions of the context layer. `contextd` is headless by default and offers
+an opt-in embedded operator web app over HTTP. Network download, PDF extraction,
+OCR and model inference remain outside the server. The
 monitor (`monitor.py`) and allowlisted PDF worker run as external clients.
 See the [threat model](doc/threat-model.md) for their trust boundaries.
 
@@ -451,6 +452,29 @@ Use `--version` to inspect the embedded release version.
 
 ## HTTP transport and security
 
+Set `MCP_HTTP_WEB_UI=1` with `MCP_TRANSPORT=streamable-http` and open
+`http://127.0.0.1:8000/ui/`. The embedded app displays diagnostics and project
+measurements, provides maintenance controls and generates local service and
+client configuration snippets. The app uses sessionless MCP on the same origin.
+It asks for a configured bearer token and holds it only in page memory.
+Setup values are processed locally in the browser. The generated Compose
+configuration admits its internal health check independently of the published
+port. For HTTP port 80, browser-origin allowlists use the normalized origins
+`http://localhost` and `http://127.0.0.1` without a port suffix; the enabled
+web app also accepts these origins when the server uses its default allowlist.
+
+For a remote installation bound to loopback, forward the server port through SSH:
+
+```bash
+ssh -N -L 8000:127.0.0.1:8000 user@server
+```
+
+Open the same local URL while the tunnel is active. If explicit Host or Origin
+allowlists are configured, include the forwarded browser host and origin.
+The app shares the server's admission policy and privileges. See the
+[threat model](doc/threat-model.md) for deployment risks.
+
+
 Both stdio and Streamable HTTP support MCP revisions `2024-11-05`,
 `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`. The older
 revisions use the `initialize` handshake and HTTP sessions with a 30-minute
@@ -466,8 +490,8 @@ protocol generations.
 Streamable HTTP clients connect to `http://localhost:8000/mcp`. All HTTP routes
 enforce exact Host validation. Browser requests with an `Origin` header also
 require an exact allowed origin. Optional bearer authentication applies to
-every route, including health, except the OAuth Protected Resource Metadata
-discovery route:
+every route, including health and diagnostics, except OAuth Protected Resource
+Metadata discovery and the optional static operator web assets:
 
 ```bash
 MCP_HTTP_BEARER_TOKEN='replace-me' \
@@ -520,7 +544,8 @@ Stdio remains the default transport when `MCP_TRANSPORT` is omitted.
 | `MCP_CONTEXT_UID`, `MCP_CONTEXT_GID` | Compose image user ids, default `1000:1000`. |
 | `MCP_TRANSPORT` | `stdio` or `streamable-http`. |
 | `HOST`, `PORT` | HTTP bind address and port. |
-| `MCP_HTTP_BEARER_TOKEN` | Optional pre-provisioned bearer token for HTTP routes other than Protected Resource Metadata discovery. |
+| `MCP_HTTP_WEB_UI` | Set to `1` to enable the embedded HTTP operator web app (default off). |
+| `MCP_HTTP_BEARER_TOKEN` | Optional pre-provisioned bearer token for HTTP data routes, with exemptions for Protected Resource Metadata discovery and static operator assets. |
 | `MCP_HTTP_PUBLIC_BASE_URL` | Optional canonical public HTTP origin; required with bearer auth. Controls metadata identifiers. |
 | `MCP_HTTP_AUTHORIZATION_SERVERS` | Comma-separated authorization-server URLs advertised by Protected Resource Metadata. Required with bearer auth. |
 | `MCP_HTTP_ALLOWED_HOSTS` | Comma-separated exact Host values. |
