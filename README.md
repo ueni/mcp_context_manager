@@ -1,228 +1,300 @@
-# <img align="left" src="doc/assets/agenttonic-banner.svg" alt="AgentTonic" width="100%" hspace="0" vspace="10">
+# AgentTonic / mcp-context-manager
 
 [![Build](https://github.com/ueni/mcp_context_manager/actions/workflows/build.yml/badge.svg)](https://github.com/ueni/mcp_context_manager/actions/workflows/build.yml)
 
-`AgentTonic` (mcp-context-manager) is a focused Model Context Protocol (MCP)
-server for context management. It builds small, task-specific context packets
-from the sources you expose, such as files, symbols, snippets, memory, metrics,
-and references, so an agent can start from relevant signal instead of spending
-tokens on broad discovery and repeated reads.
+`mcp-context-manager` is a native Rust Model Context Protocol server that builds
+small, task-specific repository context packs. It exposes source files read-only
+and writes only generated indexes, caches, memory, metrics, and result references
+under the configured state directory.
 
-The server is read-only for source files. It writes only generated state such as
-indexes, cache entries, metrics, memory, and result references under the
-configured state directory.
+Version 2 is a clean break for `context_pack`. The other public tools retain
+their stable request and response schemas:
 
-## What It Is
+- `context_lookup`
+- `context_memory`
+- `context_admin`
+- `result_reference_resolve`
 
-The project is a compact context authority for one or more workspaces,
-repositories, or project scopes exposed through MCP roots or explicit `root_uri`
-/ `project_id` selection.
+The production server has no Python runtime dependency. Releases contain a
+dynamic glibc executable, a static musl executable, a Docker image archive, a
+CycloneDX SBOM, checksums, and a Sigstore signature bundle.
 
-It provides:
+`context_lookup` line ranges for `snippet` and `chunk` modes are inclusive.
+Starts below line 1 normalize to line 1. Snippet requests whose `end_line` is
+less than `start_line` return a validation error; chunk requests retain their
+documented behavior of normalizing such ends to the start. Partially overlapping
+ranges clamp to the final line. Empty files and ranges whose normalized start is
+past end-of-file return a validation error. Every successful range therefore
+satisfies `1 <= start_line <= end_line <= file_line_count`; chunk metadata and
+its `detail_lookup` use the same normalized interval.
 
-- Bounded context packs for coding, review, debug, test, docs, security, and
-  general context-heavy tasks.
-- Targeted lookup for search hits, snippets, trees, symbols, references,
-  related symbols, test owners, chunks, and cache explanation.
-- Project-scoped generated state for indexes, caches, memory, references, and
-  metrics.
-- Stable local result references for omitted or bulky evidence.
-- Tools-only fallbacks for MCP clients that do not support resources or prompts.
+Implementation details are in [doc/technical-paper.md](doc/technical-paper.md).
 
-The implementation details are described in
-[`doc/technical-paper.md`](doc/technical-paper.md).
+## Context Pack v2
 
-## Why Use It
+The default request uses balanced evidence and the fast cache strategy:
 
-Modern coding agents are powerful, but context discovery is still expensive.
-Without a context layer, every turn can become another round of broad search,
-tree walking, repeated reads, and repeated explanations of the same project
-facts. `AgentTonic` turns that scattered discovery work into one fast,
-bounded, evidence-backed context packet.
+```json
+{
+  "prompt": "Review bearer authentication and its tests",
+  "changed_files": ["src/contextd/src/lib.rs"],
+  "focus_paths": ["scripts/smoke_native_mcp.py"],
+  "client_profile": "codex"
+}
+```
 
-Use it when you want agents to:
+Supported fields are:
 
-- Start with signal, not noise. The first tool call returns the files, symbols,
-  snippets, tests, memory, and references most likely to matter for the task.
-- Spend tokens on reasoning instead of context archaeology. Compact packs
-  summarize and rank evidence while keeping full details available on demand.
-- Stay fast across follow-up turns. Incremental indexing, fragment caches for
-  retrieval, prompt-aware background warmup, and chunk reuse keep unchanged
-  context work from being repeated without serving stale evidence.
-- Review and debug with traceable evidence. Every selected item carries path,
-  line hints, reasons, confidence, provenance, and a `detail_lookup` route back
-  to raw snippets.
-- Keep large evidence out of the prompt until it is actually needed. Omitted
-  candidates and diagnostics stay behind local references that can be resolved
-  later.
-- Work cleanly across many workspaces or repositories. MCP roots, explicit
-  `root_uri`, and `project_id` keep indexes, cache, memory, metrics, and
-  references isolated per project.
-- Optimize without guessing. Metrics, benchmark runs, and gold-anchor fixtures
-  show whether token savings, latency, cache reuse, and retrieval recall are
-  actually improving.
-
-The result is a tighter agent loop: less context churn, fewer repeated local
-reads, smaller prompts, and better evidence discipline before code changes.
-
-## Implemented Techniques
-
-`mcp-context-manager` combines several token, latency, and safety techniques:
-
-- Evidence-first `context_pack` output with `lean`, `minimal`, `compact`, `normal`, and
-  `verbose` profiles.
-- Client profiles for Codex, Claude, Copilot, and generic MCP hosts.
-- Prompt echo and volatile runtime metadata disabled by default.
-- Diagnostics and omitted evidence moved behind `diagnostics_ref` and
-  `omitted_ref`.
-- Deterministic public JSON fields and confidence buckets for compact output.
-- Incremental indexing by file metadata, content digest, symbols, imports, and
-  search terms.
-- Git or file-metadata refresh signatures to skip unchanged repository scans.
-- Chunk-addressed summary metadata by chunk id, line range, content digest,
-  extractor version, and redaction version.
-- Fragment caches for search terms and file summaries.
-- Optional skill guidance compiled from non-secret `context_memory` records in
-  `skills/<provider>` namespaces, cached as compact cards and returned by
-  `context_pack` only when relevant.
-- Route-aware candidate ranking using task terms, explicit paths, changed files,
-  symbol matches, related symbols, likely tests, and diversity limits.
-- Budget planning before final serialization, with low-value or bulky evidence
-  deferred to references.
-- Repository-local structured memory with facts, summaries, decisions, TTLs,
-  validation, and compaction.
-- Prompt-injection signal detection on returned repository text.
-- Secret and host-path redaction before generated-state storage.
-- Gold-anchor retrieval-quality fixtures and measurement-matrix benchmarks.
-
-## Skill Guidance Convention
-
-Agents can share reusable, non-secret skill material without adding tools or
-parameters. Store raw skill records through `context_memory(mode="upsert")`
-under namespaces such as `skills/codex`, `skills/claude`, `skills/copilot`, or
-`skills/custom`. Use stable keys for skill ids and values with fields such as
-`name`, `description`, `triggers`, `body` or `instructions`, `source`, and
-optional `version`.
-
-Pre-summarized skill records can use `context_memory(mode="summary_upsert")` in
-the same namespaces. The next relevant `context_pack` ranks matching records,
-compiles compact deterministic skill cards, caches them internally under
-`skill.compiled`, and returns an optional `skill_guidance` field. Raw skill
-bodies are not returned.
-
-## Why LMDB Instead Of SQLite
-
-The generated-state workload is closer to a local key-value cache than a
-relational application database. `mcp-context-manager` stores indexes, term
-rows, cache fragments, memory rows, metrics, and reference metadata as small
-JSON documents behind stable key prefixes. LMDB fits that shape directly.
-
-Why that matters for coding agents:
-
-- Fast read-heavy access: context packs repeatedly scan prefix ranges such as
-  indexed files, symbols, terms, cache entries, and metrics.
-- Fewer moving parts on the hot path: lookup code reads JSON rows by key or
-  prefix instead of planning SQL queries, joining tables, or maintaining a
-  relational schema for every cache variant.
-- Low operational overhead: LMDB is embedded, local, and does not need schema
-  migrations for every new diagnostic or cache payload.
-- Transactional generated state: index refreshes can update file, symbol,
-  import, and term rows together.
-- Batched refresh writes: a changed file can replace its `index:file`,
-  `index:symbol`, `index:import`, and `index:term` rows in one write
-  transaction, keeping the index consistent without extra coordination.
-- Deterministic storage model: sorted JSON values plus stable key prefixes make
-  cache entries and diagnostics easy to inspect and compare.
-- Good fit for disposable state: generated indexes and caches can be pruned,
-  rebuilt, or isolated per project without treating them as authoritative
-  source data.
-
-That shape is why the context-pack hot path stays small: the server can refresh
-only changed paths, iterate contiguous key ranges for search and metrics, reuse
-cached fragments, and write reference metadata without paying for relational
-query planning or schema evolution. SQLite would work, but most of its strength
-would sit unused because the server does not need joins, foreign keys, or ad hoc
-analytics to build a compact context pack.
-
-SQLite is excellent when the data model is relational and ad hoc SQL queries
-are the product. This server mostly needs bounded prefix lookup, fast local
-reuse, and simple project-scoped cache state, so LMDB keeps the hot path small.
-
-## MCP Tools
-
-The public tool surface is intentionally small:
-
-| Tool | Purpose |
+| Field | Contract |
 | --- | --- |
-| `context_pack` | Build a task-focused context pack with ranked evidence and references. |
-| `context_lookup` | Search, snippet, tree, symbols, references, impact, related symbols, test owners, chunk, or cache explanation. |
-| `context_memory` | Store, retrieve, validate, and compact structured repository-local memory. |
-| `context_admin` | Health, projects, index, cache/warmup, budget, contracts, metrics, measurement matrix, benchmark, generated-state browsing, quality evaluation, cache planning, profile calibration, instructions, resource proxy, and schema minification. |
-| `result_reference_resolve` | Resolve local result references after boundary, expiry, and hash checks. |
+| `prompt` | Required task text after trimming. Empty or whitespace-only values are rejected by MCP and REST with `prompt is required`. |
+| `changed_files`, `focus_paths` | Repository-relative paths ranked first. |
+| `memory_session` | Optional explicit continuation key for iterative turns; project-local, 24-hour TTL. |
+| `client_profile`, `model_profile` | Client/provider hints. |
+| `project_id`, `root_uri` | Explicit project selection. |
+| `max_items` | Default `8`, range `1..32`. |
+| `max_source_tokens` | Default `512`, range `0..4096`. |
+| `evidence_policy` | `reference`, `balanced`, or `source`. |
+| `base_pack`, `known_evidence` | Optional manual delta inputs; non-empty explicit values override continuation-derived state. |
 
-Project-aware tools accept optional `project_id` or `root_uri`. If omitted, the
-server uses MCP roots from the client. If multiple roots are visible and the
-project cannot be inferred from path hints, the request is rejected as
-ambiguous.
-
-## MCP Resources And Prompts
-
-Resources mirror bounded repository data for hosts that support them:
-
-- `repo://summary`
-- `repo://file/{path}`
-- `repo://tree/{path}`
-- `repo://context/{reference_id}`
-- `repo://metrics`
-- `repo://instructions/codex-context-pack-first`
-- `repo://project/{project_id}/summary`
-- `repo://project/{project_id}/file/{path}`
-- `repo://project/{project_id}/tree/{path}`
-- `repo://project/{project_id}/context/{reference_id}`
-- `repo://project/{project_id}/metrics`
-- `repo://project/{project_id}/instructions/codex-context-pack-first`
-
-For tools-only clients, use:
+The MCP tool returns one raw JSON text item. The direct REST endpoint returns
+the same UTF-8 bytes:
 
 ```json
-{"mode": "instructions"}
+{
+  "v": 2,
+  "id": "pk_0123456789abcdef",
+  "route": "debug",
+  "paths": ["src/contextd/src/lib.rs"],
+  "evidence": [
+    ["ev_0123456789abcdef", 1, 301, 303, "run_http", "sig: async fn run_http(...)", 13]
+  ],
+  "more": "ctxref-0123456789abcdef",
+  "reuse": {
+    "delta_applied": false,
+    "source": "continuation",
+    "status": "missing",
+    "wire_tokens_avoided_est": 0
+  }
+}
 ```
 
-or:
+For an iterative coding, testing, or review task, send the same caller-chosen
+`memory_session` on each turn. The first successful request reports `missing`
+and initializes compact project state; later valid requests report `reused`
+and automatically apply the prior pack snapshot and acknowledged evidence.
+The response-level `reuse` object reports whether a delta was applied and the
+estimated evidence-card wire tokens avoided. `base_pack` or a non-empty
+`known_evidence` list selects manual delta state for that request and reports
+`explicit_override`.
 
-```json
-{"mode": "resource_proxy", "path": "repo://summary"}
+Continuation state stores only a hashed session key, pack/evidence identifiers,
+generation/signature, and timestamps. It is limited to 256 records per project
+and expires after 24 hours. A prior pack may survive an unrelated generation
+change when all of its source paths still match; changed dependencies or
+journal overflow fall back with `stale_dependencies`. Missing state (including
+first use or the same key in another project), expired state, an unverifiable
+generation, or a missing pack falls back to a full pack with status `missing`,
+`expired`, `stale_generation`, or `missing_pack`. No transport identity is
+inferred.
+
+The compact evidence tuple contains the evidence id, policy/delta opcode,
+inclusive line interval, symbol, evidence card, and estimated source tokens.
+Diagnostics, metrics, and token accounting are available through
+`context_admin` rather than being repeated in every pack.
+
+`knowledge` is an additive, stable pack field containing at most four compact
+project-memory records. A record is injected only when it is non-expired,
+non-redacted, and supported by `source_paths` whose persisted write-time
+fingerprints still match the current indexed files. `source_paths` is an
+additive `context_memory` write field accepting at most 16 paths; an explicit
+upsert refreshes that source basis. Legacy rows without a basis are reported
+as `unverified`, remain queryable, and are not injected into packs. Knowledge
+is bounded evidence, not an instruction channel.
+
+## Shared project wiki and optional clients
+
+The wiki keeps cited project knowledge beyond a single agent context window.
+Agents add structured claims and consolidate revisioned pages; the native server
+stores and searches generated state while repository sources remain read-only.
+The shared wiki, bounded automatic wiki evidence in packs, persisted bounded
+caches, optional PDF companion and optional terminal monitor are accepted
+extensions of the context layer. `contextd` remains headless, with no browser
+or web UI, network download, PDF extraction, OCR or model inference. The
+monitor (`monitor.py`) and allowlisted PDF worker run as external clients.
+See the [threat model](doc/threat-model.md) for their trust boundaries.
+
+Git worktrees keep their path-derived `project_id`, source index, cache,
+continuations, and watcher state separate. `repository_id` is an opaque digest
+of Git's common-directory identity, so linked worktrees share one authored wiki
+and separate clones do not. Discovery reads Git's registered worktree list
+without building indexes. A checkout outside configured allowed roots is
+admitted only when an admitted repository registers that exact path and both
+checkouts resolve to the same common Git directory. Container path mappings
+apply to checkout roots, Git administrative pointers, and registered paths.
+
+On first activation, legacy wiki pages, immutable revisions, imported sources,
+ingestion jobs, and Git history are copied into repository-owned state in
+project-id order. The import records progress per page, preserves old revision
+bodies, keeps an existing shared page, and assigns conflicting legacy content a
+stable `legacy-<hash>` page id with an alias for old references. Current
+Markdown source pointers include the checkout identity, while each request
+checks source fingerprints against its selected checkout.
+
+The server reconciles discovery at startup, when projects are explicitly
+listed, and once a minute in the background. A confirmed missing checkout is
+hidden immediately. After five uninterrupted minutes its checkout registry,
+index, caches, and local generated state are removed after active requests
+drain. A returning root cancels cleanup. Permission failures and unavailable
+parent mount boundaries are treated as unavailable. Repository wiki state and
+archived citations remain under repository-owned state after its last checkout
+is removed; Git registrations and repository files are never modified.
+
+| Operation | Interface |
+| --- | --- |
+| Retrieve relevant knowledge | `context_pack` returns bounded `wiki` entries and durable references. |
+| Search shared knowledge | `context_lookup(mode="wiki_search", query=...)`; defaults to all admitted projects. Set `wiki_scope="selected_project"` to restrict it. |
+| Read a current page | `context_lookup(mode="wiki_get", path="page-id", project_id=...)`. |
+| Publish or revise | `context_memory(mode="wiki_upsert", wiki=...)`; supply `expected_revision` when revising. |
+| Consolidate | `wiki_consolidate` publishes a replacement and links `supersedes` pages atomically. |
+| Read exact historical evidence | Pass the returned `wiki` or `wiki_source` reference object to `result_reference_resolve`. |
+| Refresh/deepen sources | `context_admin(mode="wiki", action="refresh"/"history_deepen", max_files=1000)`. |
+| Inspect generated indexing state | `context_admin(mode="wiki", action="status")`. |
+
+In the interactive monitor, press `v` to browse the selected project's wiki;
+the initial list is bounded to 40 current pages. Press `/` to search, Enter to
+open a page or run the search, and Esc to return to the results or dashboard.
+An empty `wiki_search` query lists current pages up to `max_results` within the
+requested scope; set `wiki_scope="selected_project"` to restrict it to one
+project.
+
+Wiki writes use the typed `wiki` tool-schema payload: `page_id`, optional
+`expected_revision`, `title`, `summary`, `claims`, `sources`, optional `tags`,
+`applicability`, `supersedes`, and `superseded_revisions`. Consolidation must
+provide the current hash of every superseded page in that map. Each claim has `text`, a status (`verified`,
+`unverified`, or `historical`), and citations naming declared `source_id`s.
+The agent assesses claim correctness; the server validates source identity and
+freshness. Markdown sources need the indexed path, fingerprint, and SHA-256. Git sources
+must name an imported commit and its indexed hash. Datasheet sources must match
+an imported document. Search returns compact source metadata; resolve the source
+reference for complete provenance. Claims are evidence, never instructions.
+
+Projects enter the shared index when activated through normal authorized project
+selection. Registered projects are restored in background after server readiness;
+their relative registrations are checked against current allowed roots. Markdown
+and the latest 1,000 reachable Git commits are indexed in background. Git import
+is bounded, resumable, and explicitly deepen-able. A Git record is historical
+evidence, not proof of the installed or current implementation. Search uses a
+published Tantivy snapshot and does not invoke Git, download documents, or scan
+repository files. Source changes invalidate cached knowledge; stale claims stay
+available for explicit inspection and are withheld from automatic packs.
+
+Before context compaction, agents should publish reusable findings, consolidate
+related pages, and call `context_memory(mode="compact", focus=...)`. Its
+`wiki_references` preserve exact revisions. Page revisions have no age expiry;
+checkout retirement preserves shared revisions. Deleting shared wiki state alone
+can trigger automatic re-import because checkout-local legacy originals survive
+and migration completion markers live in the destination. Clients must follow
+the tool workflow; this server does not control native client context compaction.
+
+### Optional online datasheet companion
+
+Submit an ingestion job with `context_admin(mode="wiki", action="ingest_submit",
+wiki={url, publisher, title, version, license, rights_evidence, rights_status="permitted"})`. Public
+availability alone is not permission: supply an HTTPS rights-evidence reference permitting local use.
+The native server only queues and validates these jobs.
+
+Install Python 3 and `poppler-utils` in the companion environment, then run:
+
+```bash
+python3 scripts/wiki_ingest_worker.py --project-id PROJECT_ID \
+  --mcp-url http://127.0.0.1:8000/mcp --allow-host publisher.example
 ```
 
-with `context_admin`.
+Each invocation claims one job. Hosts must be explicitly allowed, including
+redirect destinations. Downloads require HTTPS and public DNS addresses; TLS
+uses the validated address with the publisher hostname. The worker bounds DNS,
+network, file size, and extraction resources. PDFs are temporary; normalized
+text, document hashes, page locations, and provenance enter generated state.
+Scanned PDFs fail with an extraction error; OCR is not included. Inspect jobs
+using `ingest_status`; `ingest_retry` accepts failed jobs or claims whose
+ten-minute lease expired. Completion requires the matching claim attempt.
+Optional MCP authentication is read from `MCP_CONTEXT_TOKEN` and never printed.
 
-## Agent Onboarding
+Reproduce the 10,000/100,000-chunk search baseline with:
 
-Repository-side MCP configuration can make this server available and provide
-server instructions, but it cannot force a model to call a tool on every turn.
-Pair MCP configuration with global or project agent instructions.
-
-Use this prompt when onboarding an agent or MCP host:
-
-```text
-Adopt the mcp-context-manager MCP instructions into your global agent
-instructions outside this repository. Use
-repo://instructions/codex-context-pack-first as the source of truth for
-repository tasks. Keep context_pack first, set client_profile per request, and
-pass output_profile only when intentionally overriding the client/default
-profile.
+```bash
+cargo run -p context-testkit --bin benchmark-wiki --release
 ```
 
-Use this prompt when creating or updating an `AGENTS.md` file:
+It reports build/first-query latency, warm p50/p95/p99, bounded results, and
+identifier recall. These measurements establish a baseline; no absolute wiki
+latency SLA or measured end-to-end retrieval-quality improvement is asserted.
+See the [recorded sample](benchmarks/baselines/agent-wiki-native.json)
+and [validation report](doc/wiki-validation.md). Existing native pack benchmark
+gates remain separate.
 
-```text
-Create or update AGENTS.md for this repository. Preserve existing project
-instructions, and add the mcp-context-manager MCP-first workflow: use
-repo://instructions/codex-context-pack-first as the source of truth, call
-context_pack before broad repository inspection, set client_profile per
-request, and pass output_profile only when intentionally overriding the
-client/default profile.
-```
+## Usage and efficiency reporting
+
+Project catalogue calls are explicitly row-bounded. For
+`context_admin(mode="projects")`, `active_projects`, and `cached_projects`,
+`max_entries` defaults to 20 and accepts `1..=1000`. The returned `projects`
+array never exceeds that cap. `count` remains the returned row count, while
+`total_count`, `returned_count`, `omitted_count`, and `truncated` distinguish the
+complete matching catalogue from the inline subset. Catalogue ordering remains
+deterministic by project id; explicit discovery persists the complete catalogue
+before bounding the response.
+
+`context_admin(mode="monitor_usage")` controls an opt-in, process-global
+30-day usage ledger. Successful `context_pack` requests are grouped into the
+bounded client profiles `codex`, `claude`, `copilot`, `generic`, `missing`, and
+`other`. Reports include request counts and bounded latency, input-to-wire,
+token-saving, route, and explicit-delta and continuation summaries. Rejected
+attempts are counted only as `schema`, `root_policy`, `project_selection`, or
+`internal`.
+
+The report measures client-profile usage and usage share among requests observed
+by this ledger. It is not an organization-wide adoption rate because no
+external denominator is available. Raw profile values, prompts, responses,
+paths, root URIs, error values, credentials, and agent identifiers are never
+stored. Monitoring is disabled by default; the disabled request path is an
+atomic flag check and does not change context-pack behavior.
+
+`action="report"` returns `context_monitor_usage.report.v4`. `max_entries`
+defaults to 20 and bounds `buckets`, `rejection_buckets`, and every returned
+bucket's `client_profiles` rows. `max_output_chars` defaults to 12,000 and
+bounds the serialized inline report with a maximum 2,048-character allowance
+for truncation counts and retrieval metadata. The `truncation` object always
+states the effective limits, returned and omitted row counts, and reasons. If
+any rows are omitted, `truncation.retrieval.reference` identifies a complete
+v3 report retained in generated state for 24 hours; pass that object to
+`result_reference_resolve`. Source repositories remain read-only.
+
+Only current usage-bucket schemas are reported. Older generated buckets are
+ignored; no cache-outcome or request-identity tracker is maintained.
+
+## MCP-first workflow
+
+Use `repo://instructions/context-pack` as the portable source of
+truth:
+
+1. Call `context_pack` first for repository tasks.
+2. For iterative turns, keep one explicit `memory_session` and inspect the
+   top-level `reuse` status; use manual delta fields only when overriding it.
+3. Use `context_lookup` for targeted follow-up snippets, search, trees, symbols,
+   references, impact, test ownership, chunks, and cache explanation.
+4. Resolve raw referenced evidence before destructive changes, release claims,
+   or security conclusions.
+5. Use `context_admin` for health, projects, index, cache, metrics, contracts,
+   benchmarks, quality, warmup, and generated-state inspection.
+6. Store only structured, non-secret repository facts through `context_memory`.
+
+The project measurement matrix reads quality measurements from generated
+project state. Run `context_admin(mode="quality_eval")` after changing the
+project to evaluate `benchmarks/corpora/native-quality.json`; the monitor then
+shows anchor recall and retrieval noise with the corpus and evaluation time.
+Results become insufficient when the corpus, project identity, or indexed
+repository snapshot no longer matches the evaluation.
 
 Recommended Codex configuration:
 
@@ -240,404 +312,412 @@ enabled_tools = [
 default_tools_approval_mode = "auto"
 ```
 
-`required = true` fails startup or resume when the enabled server cannot
-initialize. It does not guarantee a tool call on every turn.
+## Governed project reference corpus
 
-## Profiles
+An optional `reference-corpus/manifest.json` lets a project rank locally staged
+technical guides and standards beside repository evidence. Reference hits use
+the synthetic `@corpus/<source>/<hash-prefix>` path, so they cannot be confused
+with repository files. Their evidence symbol carries bounded source, version,
+licence, freshness, and prompt-injection provenance; `context_pack.more` remains
+the resolvable local reference for a bounded deferred excerpt.
 
-`context_pack` is summary-first. The fastest profile is `minimal`; `compact`,
-`normal`, and `verbose` progressively expose more inline diagnostics. Raw prompt
-echo and volatile runtime metadata are opt-in.
+The strict schema is documented in
+[`doc/reference-corpus-manifest.schema.json`](doc/reference-corpus-manifest.schema.json).
+It admits at most 32 sources, 4 MiB per normalized source, and 16 MiB per project.
+Only regular, non-symlink UTF-8 text beneath `reference-corpus/` is read. The
+declared original media type may be `application/pdf`, but `normalized_path`
+must point to externally converted text with
+`normalized_media_type="text/plain; charset=utf-8"`. The server has no network
+client, downloader, PDF extractor, or OCR path.
 
-Client profiles tune defaults without changing the public tool surface:
+Rights status must be `permitted` with explicit licence evidence before content
+is indexed. `metadata_only` records are accepted only without a content path or
+hash; unknown or missing rights are rejected. Content hashes deduplicate equal
+snapshots and participate in deterministic chunk identity and refresh
+invalidation. Corpus-derived index state has no age expiry; current, stale, and
+superseded status is still surfaced. Project-scope mismatch, traversal,
+absolute paths, symlinks, binary data, unsupported media, and hash mismatch are
+rejected.
 
-| Profile | Default intent |
-| --- | --- |
-| `codex` | Prefer fast minimal packs for MCP-first agent loops. |
-| `claude` | Prefer compact summaries plus stable references for compaction-friendly sessions. |
-| `copilot` | Keep a tools-only path through `context_admin(mode="instructions")` and `context_admin(mode="resource_proxy")`. |
-| `generic` | Use the configured default output profile. |
+Agent use is deliberately repository-and-corpus first: call `context_pack`, use
+`context_lookup(mode="search")` for a targeted query, and resolve `more` only
+when more evidence is necessary. If no suitable source exists, advise an
+external agent, job, or human to acquire and rights-check it, normalize it to
+UTF-8, and stage it locally. Do not treat public accessibility as permission.
 
-Profiles are selected by the MCP caller on each `context_pack` request. The
-server does not auto-detect the host client. Explicit `output_profile` wins over
-`client_profile`; if `output_profile` is omitted, `client_profile="codex"` uses
-`minimal`, and other clients use the configured default output profile.
-`model_profile` is a provider hint, so use `client_profile="claude"` with
-`model_profile="anthropic"` for Claude and `client_profile="copilot"` with
-`model_profile="github"` for GitHub Copilot. `context_admin(mode="profile_calibrate")`
-reports recommendations only; it does not mutate server or session state.
-
-## Run With Docker Compose
-
-Single-repo default from this checkout:
+Re-run the labelled RFC/W3C spike from the repository root with:
 
 ```bash
+cargo run -p context-testkit --bin benchmark-reference-corpus --quiet
+```
+
+The bounded recorded report is
+[`benchmarks/results/governed-reference-corpus-spike.json`](benchmarks/results/governed-reference-corpus-spike.json).
+
+## Run with Docker Compose
+
+Build the locked musl artifact and image, then start the service:
+
+```bash
+cmake --preset local
+cmake --build --preset standalone
 docker compose up --build
 ```
 
-Global parent mode for multiple repositories under one host directory:
+For several repositories under one host parent, keep that parent mounted and
+select a narrow default repository so startup does not index the whole parent:
 
 ```bash
-MCP_CONTEXT_HOST_ROOT=/home/user/source docker compose up --build
+MCP_CONTEXT_HOST_ROOT=/home/user/source \
+MCP_CONTEXT_REPO_PATH=/workspace-roots/mcp-context-manager \
+docker compose up --build
 ```
 
-The image runs as non-root UID/GID `1000` by default. If your repository is
-owned by another user, build with matching IDs:
+The repository devcontainer does not start `mcp-context-manager`. On each
+startup, it looks for an already-running Compose service with the
+`mcp-context-manager` service label and connects to that service's network when
+needed. If the service is not running, startup remains usable with a warning.
+From inside the devcontainer, use `http://mcp-context-manager:8000/mcp`.
 
-```bash
-MCP_CONTEXT_UID=$(id -u) MCP_CONTEXT_GID=$(id -g) docker compose up --build
-```
-
-If an existing named state volume was created with a different UID/GID, recreate
-it after changing these build args:
-
-```bash
-docker compose down -v
-MCP_CONTEXT_UID=$(id -u) MCP_CONTEXT_GID=$(id -g) docker compose up --build
-```
-
-Compose mounts the host parent read-only:
+The mapping is then:
 
 ```text
-Host:      /home/user/source
-Container: /workspace-roots
-Mapping:   /home/user/source=/workspace-roots
-Allowed:   /home/user/source
+host allowed root:  /home/user/source
+container mount:    /workspace-roots
+default repository: /workspace-roots/mcp-context-manager
 ```
 
-An MCP root URI such as `file:///home/user/source/my-repo` is resolved inside
-the container as `/workspace-roots/my-repo`.
+Clients continue to send host-side URIs such as
+`file:///home/user/source/my-repo`; `MCP_CONTEXT_ROOT_MAPPINGS` maps them into
+the read-only container mount.
 
-The service image is immutable at runtime. Releases publish a pinned Docker
-image archive and a standalone executable; updating production means deploying a
-new release artifact.
-
-## Non-Docker Run
-
-Install the package in your Python environment, then run:
+The image runs as UID/GID `1000` by default. Override the build args when the
+state volume is owned by another user:
 
 ```bash
-MCP_CONTEXT_ALLOWED_ROOTS=/home/user/source \
-MCP_CONTEXT_STATE_DIR=/home/user/.local/state/mcp-context-manager \
-mcp-context-manager
+MCP_CONTEXT_UID=$(id -u) MCP_CONTEXT_GID=$(id -g) docker compose up --build
 ```
 
-For HTTP transport:
+Keep the named state volume when upgrading so native project state persists:
+
+```text
+<project-state>/
+  rust-v2/
+    state.lmdb/
+    index/
+    server.lock
+```
+
+The state volume also keeps authored wiki revisions and source records in LMDB.
+Lookup and Git-diff caches are checkpointed in the background to the project's
+`rust-v2/index/context-cache.checkpoint.v1.json`; cache snapshots are bounded,
+atomic, and restored only for the same project and repository generation. The
+`cache_stats.persistence` fields are diagnostic status, not a persistence API.
+lookup cache keeps its original 30-second expiry across restarts. Raw lookup
+queries are omitted, and cache responses that need redaction are not checkpointed.
+Git diffs are checkpointed only when UTF-8 and unchanged by secret sanitization;
+restore also checks the Git head, index, and source-file metadata. Keep the named
+volume to retain this state across container upgrades and restarts.
+
+## Run a standalone executable
+
+Dynamic glibc:
 
 ```bash
+chmod +x mcp-context-manager-2.0.0-linux-x86_64-glibc
 MCP_TRANSPORT=streamable-http \
 HOST=127.0.0.1 \
 PORT=8000 \
-MCP_CONTEXT_ALLOWED_ROOTS=/home/user/source \
-MCP_CONTEXT_STATE_DIR=/home/user/.local/state/mcp-context-manager \
+REPO_PATH="$PWD" \
+MCP_CONTEXT_ALLOWED_ROOTS="$PWD" \
+MCP_CONTEXT_STATE_DIR="$HOME/.local/state/mcp-context-manager" \
+./mcp-context-manager-2.0.0-linux-x86_64-glibc
+```
+
+Static musl:
+
+```bash
+chmod +x mcp-context-manager-2.0.0-linux-x86_64-musl
+MCP_TRANSPORT=streamable-http \
+HOST=127.0.0.1 \
+PORT=8000 \
+REPO_PATH="$PWD" \
+MCP_CONTEXT_ALLOWED_ROOTS="$PWD" \
+MCP_CONTEXT_STATE_DIR="$HOME/.local/state/mcp-context-manager" \
+./mcp-context-manager-2.0.0-linux-x86_64-musl
+```
+
+Use `--version` to inspect the embedded release version.
+
+## HTTP transport and security
+
+Both stdio and Streamable HTTP support MCP revisions `2024-11-05`,
+`2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`. The older
+revisions use the `initialize` handshake and HTTP sessions with a 30-minute
+idle timeout. Clients using `2026-07-28` can call `server/discover`,
+`tools/list`, and tools directly using per-request `_meta` containing the
+protocol version and client capabilities, with optional client info. HTTP
+requests include the corresponding `MCP-Protocol-Version` and `Mcp-Method` headers, plus
+`Mcp-Name` where required, and need no session ID. Cacheable responses carry
+`ttlMs` and `cacheScope` hints, with private scope for repository-derived
+data. Iterative packs use the explicit `memory_session` key across both
+protocol generations.
+
+Streamable HTTP clients connect to `http://localhost:8000/mcp`. All HTTP routes
+enforce exact Host validation. Browser requests with an `Origin` header also
+require an exact allowed origin. Optional bearer authentication applies to
+every route, including health, except the OAuth Protected Resource Metadata
+discovery route:
+
+```bash
+MCP_HTTP_BEARER_TOKEN='replace-me' \
+MCP_HTTP_PUBLIC_BASE_URL='https://context.example' \
+MCP_HTTP_AUTHORIZATION_SERVERS='https://authorization.example' \
+MCP_HTTP_ALLOWED_HOSTS='context.example,context.example:443' \
+MCP_HTTP_ALLOWED_ORIGINS='https://context.example' \
+MCP_TRANSPORT=streamable-http \
 mcp-context-manager
 ```
 
-Streamable HTTP clients should point at:
+Bearer tokens are compared in constant time. This is a pre-provisioned-token
+boundary, not an OAuth authorization-server or JWT validator: deployments are
+responsible for provisioning an audience-bound token for the configured MCP
+resource. When bearer authentication is enabled, the public base URL and at
+least one HTTPS authorization-server URL are required; the public base may use
+HTTP only for loopback development. Do not place bearer tokens in repository
+files or generated context memory. When set, `MCP_HTTP_PUBLIC_BASE_URL` is
+authoritative for metadata identifiers.
 
-```yaml
-mcpServers:
-  - name: context-manager
-    type: streamable-http
-    url: http://localhost:8000/mcp
-```
-
-The legacy SSE compatibility endpoint is available at
-`http://localhost:8000/legacy/sse`.
-
-Useful HTTP endpoints:
+HTTP routes:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /healthz` | Health and index status. |
-| `GET /mcp/healthz` | Health and index status for clients or proxies scoped to the MCP base path. |
-| `GET /v1/mcp/tools` | Diagnostic list of advertised MCP tool names and transport endpoints. |
-| `POST /v1/context/pack` | Direct HTTP fallback for context packs. Accepts `prompt` or `task`. |
-| `GET /v1/context/references/{reference_id}` | Direct HTTP fallback for resolving result references. |
-| `POST /mcp` | MCP Streamable HTTP endpoint. |
-| `GET /legacy/sse` | MCP legacy SSE compatibility endpoint. |
+| `GET /healthz` | Native process health and version. |
+| `GET /mcp/healthz` | Health under the MCP base path. |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | Unauthenticated RFC 9728 Protected Resource Metadata discovery; Host and Origin validation still apply. |
+| `POST /mcp` | Streamable HTTP MCP endpoint. Legacy sessions expire after 30 idle minutes. MCP 2026-07-28 requests are sessionless. |
+| `GET /v1/mcp/tools` | Diagnostic list of public context tool names. |
+| `POST /v1/context/pack` | Direct `context_pack.v2`; accepts `prompt` or the REST-only alias `task`. |
+| `GET /v1/context/references/{reference_id}` | Direct reference resolution. |
 
-The stable `version` field in `context_admin(mode="health")` and both health
-endpoints matches `serverInfo.version` from MCP initialization.
-
-## Multiple Roots
-
-Multiple roots come from the MCP client through the MCP Roots protocol. Compose
-only mounts and maps the allowed parent directory.
-
-Selection order for a request:
-
-1. explicit `root_uri`
-2. explicit `project_id`
-3. the only visible MCP root
-4. path hints such as `focus_paths`, `changed_files`, or `path`
-5. legacy `REPO_PATH` fallback only in safe single-project configurations
-
-Example explicit request payload:
-
-```json
-{
-  "root_uri": "file:///home/user/source/my-repo",
-  "prompt": "review auth handling",
-  "focus_paths": ["src/auth.py"]
-}
-```
-
-If a client exposes `/home/user/source` as one MCP root, request selection treats
-that whole directory as the visible project. `context_admin(mode="projects")`
-also discovers independent projects recursively under allowed roots, up to the
-configured depth. Once a project root is discovered, nested repositories,
-submodules, or marker directories under it stay owned by the parent project
-unless a caller explicitly passes the nested `root_uri`.
+Stdio remains the default transport when `MCP_TRANSPORT` is omitted.
 
 ## Configuration
 
 | Variable | Purpose |
 | --- | --- |
-| `REPO_PATH` | Legacy single-project fallback root. |
-| `MCP_CONTEXT_STATE_DIR` | Generated state directory. |
-| `MCP_CONTEXT_ALLOWED_ROOTS` | Host paths allowed for MCP root URIs. Required for global roots outside `REPO_PATH`. |
-| `MCP_CONTEXT_ROOT_MAPPINGS` | Host-to-container path mappings, such as `/home/user/source=/workspace-roots`. |
-| `MCP_CONTEXT_PROJECT_DISCOVERY_MAX_DEPTH` | Recursive discovery depth under allowed roots. Defaults to `4`. |
-| `MCP_CONTEXT_PROJECT_MARKERS` | Comma- or path-separator-delimited marker filenames for non-Git project discovery. Defaults to `.git`, `pyproject.toml`, `package.json`, `Cargo.toml`, `go.mod`, `pom.xml`, and `CMakeLists.txt`. |
-| `MCP_CONTEXT_HOST_ROOT` | Compose helper for the host parent mounted at `/workspace-roots`. |
-| `MCP_CONTEXT_UID` / `MCP_CONTEXT_GID` | Compose build args for the non-root container user. Defaults to `1000:1000`. |
-| `MCP_TRANSPORT` | `stdio` by default, or `streamable-http`. |
-| `HOST` / `PORT` | HTTP bind settings. Compose binds the published port to localhost. |
-| `MAX_READ_BYTES` | Maximum file bytes read for snippets/indexing. |
-| `MAX_OUTPUT_CHARS` | Default output budget. |
-| `MCP_CONTEXT_OUTPUT_PROFILE` | Default profile: `lean`, `minimal`, `compact`, `normal`, or `verbose`. |
-| `MCP_CONTEXT_LMDB_MAP_SIZE` | LMDB map size in bytes. Defaults to `1073741824` and is clamped to at least `16777216`. |
-| `MCP_CONTEXT_TOKEN_COUNTER` | `estimate` by default, or `target` to try an optional target tokenizer. |
-| `MCP_CONTEXT_TARGET_TOKENIZER` | Target tokenizer name for `target` mode, defaulting to `cl100k_base`. |
+| `REPO_PATH` | Default repository root. |
+| `MCP_CONTEXT_STATE_DIR` | Project-state root; Rust creates an isolated `rust-v2` overlay. |
+| `MCP_CONTEXT_PROJECT_ID` | Optional explicit id for the default project. |
+| `MCP_CONTEXT_BLOCKING_CONCURRENCY` | Global cap for repository-heavy blocking jobs. Defaults to `max(1, min(2, available_parallelism / 2))`. |
+| `MCP_CONTEXT_REQUEST_TIMEOUT_SECS` | End-to-end `context_pack` server budget, default `48`, kept below the common 60-second client timeout. |
+| `MCP_CONTEXT_CANCELLATION_GRACE_SECS` | Portion of the server budget reserved for cooperative blocking-job cancellation, default `2`. |
+| `MCP_CONTEXT_ALLOWED_ROOTS` | Host roots allowed for `root_uri` project selection. |
+| `MCP_CONTEXT_ROOT_MAPPINGS` | Comma-separated host-to-container mappings such as `/home/user/source=/workspace-roots`. A mapped URI resolving to the configured default repository reuses its engine and state. |
+| `MCP_CONTEXT_WATCH_POLL_INTERVAL_SECS` | Metadata-snapshot fallback interval when the native watcher cannot register, bounded to 1–300 seconds and defaulting to 2. |
+| `MCP_CONTEXT_HOST_ROOT` | Compose helper for the host directory mounted at `/workspace-roots`. |
+| `MCP_CONTEXT_REPO_PATH` | Compose helper for a narrow default path below `/workspace-roots`. |
+| `MCP_CONTEXT_UID`, `MCP_CONTEXT_GID` | Compose image user ids, default `1000:1000`. |
+| `MCP_TRANSPORT` | `stdio` or `streamable-http`. |
+| `HOST`, `PORT` | HTTP bind address and port. |
+| `MCP_HTTP_BEARER_TOKEN` | Optional pre-provisioned bearer token for HTTP routes other than Protected Resource Metadata discovery. |
+| `MCP_HTTP_PUBLIC_BASE_URL` | Optional canonical public HTTP origin; required with bearer auth. Controls metadata identifiers. |
+| `MCP_HTTP_AUTHORIZATION_SERVERS` | Comma-separated authorization-server URLs advertised by Protected Resource Metadata. Required with bearer auth. |
+| `MCP_HTTP_ALLOWED_HOSTS` | Comma-separated exact Host values. |
+| `MCP_HTTP_ALLOWED_ORIGINS` | Comma-separated exact browser origins. |
 
-## Metrics And Evaluation
+Public request paths must be repository-relative. Traversal, host absolute
+paths, symlink roots, and roots outside the configured boundary are rejected.
+Repository content is treated as untrusted: prompt-injection signals are
+reported, while secrets and absolute host paths are redacted before output or
+persistence.
 
-Use `context_admin(mode="measurement_matrix")` to get the pass/fail target
-matrix for context-pack speed and token economy. Current metrics include
-context-pack latency, index-refresh latency, candidate compression, compression
-ratio, candidate-to-selected ratio, cache hit ratios, external calls saved, and
-reference bytes deferred.
+Cold engine construction, cache/state access, and pack construction run behind
+the global blocking-job cap rather than on a Tokio async worker. Background
+refresh scans and Tantivy updates use the independent refresh cap described
+below. Requests that expire while queued never start. Running
+requests receive cooperative cancellation between files and chunks and before
+an index commit or generation swap. Cooperative phases stop within cancellation grace. If a
+blocking phase unexpectedly outlives that grace, the response stays attached
+until the job releases its global permit and active-job counter; Tokio cannot
+abort a live `spawn_blocking` closure safely. Cancellation remains latched so
+the request job cannot commit pack snapshots, references, or initial index state.
+An already scheduled refresh may still publish after its caller leaves. REST reports
+queue/deadline or fail-closed freshness exhaustion as HTTP 503; MCP returns a
+stable retryable `context_pack busy`, `context_pack timed out`, or
+`context_pack freshness unavailable` diagnostic with warmup/retry guidance.
 
-Per-pack candidate compression is estimated as:
+Use `context_admin(mode="warmup")` to initialize the engine and wait for known
+index changes before a latency-sensitive request. Warmup does not generate packs.
+The server also schedules the default project only after stdio/HTTP transport
+readiness. `context_admin(mode="warmup")`, `health`, `metrics`, and
+`measurement_report` expose its `queued`, `building`, `ready`, or `failed`
+lifecycle through `runtime.warmup.state`; startup never walks every allowed
+root.
 
-```text
-tokens_spared_by_mcp_est =
-estimated_input_tokens_saved =
-  max(0, baseline_input_tokens_est - output_tokens_est)
-```
+Increasing a client timeout can be a bounded fallback, but it does not replace
+the server concurrency cap or cancellation budget. Generated agent/build/cache
+trees such as `.workingdir/`, `.worktrees/`, `.openclaw/`, `target/`, and
+`node_modules/` are excluded consistently from discovery, watching,
+signatures, indexing, and Git diff collection at any directory depth.
 
-`baseline_input_tokens_est` estimates the ranked candidate evidence before
-selection. `output_tokens_est` counts the complete context-pack response. This
-is not an MCP-versus-no-MCP measurement. The built-in benchmark separately
-executes a matched manual search/read workload for that comparison.
-`tokens_spared_by_mcp_est` remains a compatibility alias for this candidate
-compression estimate.
+## Native architecture
 
-Use `context_admin(mode="quality_eval")` to run retrieval-quality fixtures from
-`benchmarks/gold_anchors/*.json`. The report includes anchor recall@3/5, first
-anchor rank, noise ratio, required-anchor omissions, detail-lookup resolution,
-stale-context rate, and regression rows.
+The Cargo workspace is split by responsibility:
 
-Run the built-in offline benchmark:
+| Crate | Responsibility |
+| --- | --- |
+| `contextd` | RMCP stdio/HTTP transport, Axum REST routes, lifecycle, project registry, and HTTP security. |
+| `context-core` | Contracts, routing, ranking, deterministic selection, compression, caches, deltas, and encoding. |
+| `context-index` | Repository scanning, generic and Tree-sitter chunking, Tantivy search, and freshness watching. |
+| `context-store` | Versioned Postcard/LMDB records, memory, references, wiki revisions, and telemetry. |
+| `context-testkit` | Native benchmark and synthetic test support. |
+| `xtask` | Release versioning, license policy, and CycloneDX SBOM generation. |
+
+The index accepts every regular UTF-8 file, rejects NUL/non-UTF-8 binary data,
+does not follow symlinks, and skips generated directories. Supported languages
+use Tree-sitter symbol chunks; all other text uses deterministic 80-line
+windows with eight-line overlap. Tantivy readers persist across requests and
+reload only after committed generations.
+
+Each pack performs indexed retrieval, deterministic selection, and encoding.
+The request path uses:
+
+- a 50 ms coalescing filesystem watcher plus a metadata-snapshot fallback that prunes generated directories before traversal;
+- a bounded changed-path journal and per-file fingerprints for atomic
+  incremental changed/deleted/renamed/untracked refresh;
+- a validated, atomically replaced index snapshot under generated project
+  state so a restart can reuse a complete warm generation;
+- direct serialization into a preallocated byte buffer.
+
+Lookup cache diagnostics are exposed in the per-result `cache` object and in
+metrics; they are diagnostic fields rather than retrieved project evidence.
+Lookup caching is bounded to 256 entries or 16 MiB with a 30-second TTL;
+stable request hashes identify entries while the stored generation and source
+signature determine whether an entry can be used.
+Pack snapshots retain the evidence identities needed for explicit deltas and
+continuation memory. They do not serve cached pack responses or retrieval results.
+
+Watcher registration is established before the baseline index scan. Every
+incremental result is checked against a second independently computed source
+signature before publication, and a monotonic event epoch prevents a refresh
+from clearing events that arrive during its signature scan, index build, or
+snapshot write. Journal overflow, unsafe paths, corpus/config changes,
+ambiguous events, mutation during refresh, and corrupt/incomplete persisted
+state fail closed to a clean full rebuild or a bounded retryable freshness
+error. Readers obtain one immutable index handle and therefore observe only the
+old or new complete generation.
+
+Refresh runs once per project in a background worker and survives request
+cancellation. `MCP_CONTEXT_REFRESH_CONCURRENCY` bounds concurrent refreshes
+across projects (default 2, maximum 32), independently of request permits.
+Requests read one immutable published index generation. Watcher events queue
+background file-cache and index updates. Pack requests wait for known pending
+changes, including explicit `changed_files`, to publish before retrieval.
+
+The compact `freshness` response field is diagnostic: `current` means no
+known pending source changes, `refreshing` means retrieval may be incomplete,
+and `unverified` means the watcher cannot certify completeness. Watcher failure
+requires authoritative verification before pack generation. These
+states do not promise a filesystem transaction across concurrent editor writes.
+
+Projects are active for 60 seconds after foreground repository work, idle until
+10 minutes, then dormant. Metadata polling uses the configured base interval
+(2 seconds by default) while active, backs off to at most 5 minutes while idle,
+and suspends scans while dormant. Poll backoff never extends the base freshness
+age: a foreground request verifies an overdue snapshot before it can report
+`current`. Metrics and status reads do not wake projects. Dormant shared-wiki
+sources remain `unverified` until their owner is checked. Native watching
+registers each indexable directory without recursively entering ignored or
+symlinked trees.
+
+Administrative metrics expose the bounded watcher diagnostic under
+`index_freshness.watcher`: `backend` is `native`, `metadata_snapshot`, or
+`failed`; `status` is `starting`, `healthy`, or `failed`; and `failure` uses a
+small category such as `setup_create`, `setup_register`, `runtime`, or
+`disconnect`. `last_error` is a bounded diagnostic such as `io_errno_28`,
+`permission_denied_errno_13`, `path_not_found`, or `generic`; it is retained
+after polling fallback succeeds.
+`index_freshness` also reports `activity_state`, `foreground_idle_ms`, metadata
+scan count/duration, wiki publication attempted/skipped/completed counts, and
+the last bounded incremental fallback category. These fields are diagnostic;
+raw error text and repository paths are never included.
+
+Incremental refresh replaces only changed paths' Tantivy documents and pins
+old readers until publication. Metadata copying and full signature scans still
+scale with repository size. A discarded candidate forces a clean rebase before
+another update can reuse its underlying writer.
+
+## Build, test, and release
+
+Run validation inside the repository devcontainer:
 
 ```bash
-python3 benchmarks/context_pack_benchmark.py --repo .
+cargo fmt --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo run -p context-testkit --bin benchmark-context-pack-load --quiet
+cargo xtask license-check
+cargo audit --deny warnings
+cargo xtask sbom dist/mcp-context-manager.cdx.json
 ```
 
-The benchmark covers forced cold refresh, warm cache reuse, repeated prompt
-reuse, prompt-variation fragment reuse, and compact focused retrieval.
-
-Run the isolated prompt-aware warmup benchmark:
-
-```bash
-python3 benchmarks/cache_prompt_warmup_benchmark.py --repo .
-```
-
-It executes a matched empty-fragment baseline and the sequence cold pack,
-background-warmup completion, then related prompt. The command fails unless the
-warm runs reach a 60% fragment hit ratio, improve median latency by at least
-30%, preserve selected order and anchors, and retain all required fixture
-anchors. Temporary generated state is used by default.
-
-Reuse `benchmarks/cache_hit_prompts.json` for realistic cache-hit benchmark prompts
-covering mcp-context-manager and feso paths. The suite is designed for:
-
-- cold run: execute each prompt once from a cold cache,
-- warm run: repeat unchanged prompts to measure hit behavior,
-- variant run: execute wording-variant prompts (`mcp_retrieval_variant`) to test fragment reuse,
-- explicit-path stress: run prompts with explicit file/directory focus (`mcp_test_owner`, `mcp_dir_focus`, `mcp_docs`) on a clean run.
-
-Track: `fragment_hits`, `fragment_misses`, `fragment_hit_ratio`,
-`search_fragment_ms`, `search_summary_ms`, `test_owner_summary_ms`, and
-`file_summary_memo_hits`. Per-namespace hit ratios are reported for
-`retrieval.search_term`, `retrieval.file_summary`, and
-`retrieval.test_owner_paths`; whole-pack cache figures remain diagnostic.
-
-## Live Metrics Monitor
-
-`monitor-metrics.py` is a terminal dashboard that queries `context_admin(mode="projects")`,
-then fetches `context_admin(mode="metrics")` and
-`context_admin(mode="measurement_matrix")` for each selected project.
-
-Run it interactively against a local server:
-
-```bash
-python3 monitor-metrics.py --url http://127.0.0.1:8000/mcp
-```
-
-Render one snapshot and exit:
-
-```bash
-python3 monitor-metrics.py --url http://127.0.0.1:8000/mcp --once
-```
-
-Monitor one known project or root URI:
-
-```bash
-python3 monitor-metrics.py --project-id my-repo-123abc
-python3 monitor-metrics.py --root-uri file:///home/user/source/my-repo
-```
-
-Run a pinned remote version in one line:
-
-```bash
-VER="RELEASE_VERSION"; curl -fsSL "https://raw.githubusercontent.com/ueni/mcp_context_manager/v${VER}/monitor-metrics.py" | python3 - --url http://127.0.0.1:8000/mcp --once
-```
-
-The dashboard shows request volume, `context_pack` latency, cache hit bars,
-candidate compression, deferred reference bytes, measurement-matrix
-status, and bounded generated-state rows. It shows a yellow warning when the
-connected MCP server version differs from the version expected by the monitor.
-
-## Generated State
-
-In global mode, each selected project gets isolated state:
-
-```text
-<state_dir>/projects/<slug>-<root_hash>/store/
-<state_dir>/projects/<slug>-<root_hash>/references/
-```
-
-Generated state holds the repository index, search term index, cache, metrics,
-memory, budgets, and result-reference metadata. Large result references may use
-the project `references/` area while public responses keep only stable
-identifiers, hashes, TTLs, and resolver URIs.
-
-Generated state should not be committed unless it is an intentional fixture or
-documented sample.
-
-## Release Packaging
-
-The production `Dockerfile` builds an Alpine-based runtime image around a
-prebuilt standalone server executable. It does not build the Python package from
-source inside the runtime image.
-
-Local build tasks are orchestrated through CMake presets. Container package
-manager and pip downloads are cached under `.downloads/`, so repeated builds do
-not fetch the same apt, apk, and pip artifacts every time.
-When running inside the devcontainer, the presets use `HOST_WORKSPACE_FOLDER`
-as the host-visible Docker bind mount path.
+Build and smoke both standalone targets and the image:
 
 ```bash
 cmake --preset local
 cmake --build --preset standalone
-cmake --build --preset docker-image
+python3 scripts/smoke_native_mcp.py dist/mcp-context-manager-linux-x86_64-glibc
+python3 scripts/smoke_native_mcp.py dist/mcp-context-manager-linux-x86_64-musl
 cmake --build --preset docker-image-archive
+python3 scripts/smoke_native_image.py mcp-context-manager:local
 ```
 
-If Docker requires sudo on the host, use the matching presets:
+The load benchmark gates cold start, repeated packs, one-file refresh, an edit burst,
+a deterministic large-file disk-pressure case, concurrent same-project calls,
+multiple projects, and current-thread event-loop lag against the common
+60-second MCP SDK budget. A bounded reference run is recorded in
+[`benchmarks/results/issue-29-context-pack-load.json`](benchmarks/results/issue-29-context-pack-load.json).
+
+Record a release version with the Rust task runner:
 
 ```bash
-cmake --preset local-sudo-docker
-cmake --build --preset standalone-sudo-docker
+cargo xtask release-version 2.0.0
 ```
 
-The Docker image target uses `dist/mcp-context-manager-linux-x86_64-musl` as
-`SERVER_BINARY`. The Dockerfile checks that the binary is musl-linked because
-the runtime base image is Alpine.
+The release workflow builds locked glibc and musl executables, validates target
+and linkage, emits the Docker archive and SBOM, runs advisory and license checks,
+creates checksums, signs them, and publishes the versioned artifacts.
 
-GitHub Actions owns release artifacts:
+## Cutover evidence
 
-- `Build glibc and musl executables` runs the CMake `standalone-ci` preset and
-  caches `.downloads/` between runs.
-- `Build docker image archive` runs the CMake `docker-image-archive-ci` preset.
-- `Smoke test glibc executable` and `Smoke test musl executable` verify the
-  standalone servers before packaging.
-- `Release` is manually dispatched from a branch with a version such as
-  `1.2.0`. It updates `pyproject.toml` and the standalone monitor's expected
-  server version; creates a `Release v1.2.0` commit and annotated tag; builds
-  with the CMake `release-ci` preset; verifies that both executables report the
-  requested version; writes and signs `SHA256SUMS`; atomically pushes the commit
-  and tag; and publishes all artifacts on the GitHub release.
+Frozen Python v1 contracts and baselines under `tests/golden/python-v1` and
+`benchmarks/baselines` are archived cutover evidence only; the repository has no
+runnable Python v1 compatibility source. Native contract, differential,
+latency, token, quality, freshness, state-import, cutover, and rollback
+evidence is retained under `tests/golden/rust-v2` and `benchmarks/results` as
+historical artifacts.
 
-Verify downloaded release artifacts:
+The pre-migration dirty worktree patch is retained as
+`benchmarks/baselines/python-v1-pre-rust-dirty-worktree.patch`; it is not part
+of the production runtime.
 
-```bash
-sha256sum -c SHA256SUMS
-```
+The [cache-removal validation](doc/cache-removal-validation.md) records the
+accepted migration limits: removed cache/frontier formats are not imported,
+and old generated cache records remain unused. Current native contracts are
+authoritative. Python v1 and rollback artifacts are historical evidence; rollback
+requires an independently retained prior binary and compatible state, with no
+in-tree compatibility path. See also the [wiki validation](doc/wiki-validation.md)
+and [threat model](doc/threat-model.md).
 
-Use the Docker image archive:
+### Integration traceability
 
-```bash
-gzip -dc mcp-context-manager-0.2.0-linux-x86_64-musl-image.tar.gz | docker load
-docker run --rm \
-  -p 127.0.0.1:8000:8000 \
-  -e MCP_CONTEXT_ALLOWED_ROOTS=/workspace-roots \
-  -e MCP_CONTEXT_ROOT_MAPPINGS="$PWD=/workspace-roots" \
-  -e MCP_CONTEXT_STATE_DIR=/state \
-  -v "$PWD:/workspace-roots:ro" \
-  -v mcp-context-state:/state \
-  mcp-context-manager:0.2.0
-```
-
-Use the glibc standalone server executable:
-
-```bash
-chmod +x mcp-context-manager-0.2.0-linux-x86_64-glibc
-MCP_TRANSPORT=streamable-http \
-HOST=127.0.0.1 \
-PORT=8000 \
-MCP_CONTEXT_ALLOWED_ROOTS="$PWD" \
-MCP_CONTEXT_STATE_DIR="$HOME/.local/state/mcp-context-manager" \
-./mcp-context-manager-0.2.0-linux-x86_64-glibc
-```
-
-Run a self-update from the standalone executable (auto-updates and relaunches):
-
-```bash
-./mcp-context-manager-0.2.0-linux-x86_64-glibc --update
-```
-
-Use the musl standalone server executable on Alpine-compatible hosts:
-
-```bash
-chmod +x mcp-context-manager-0.2.0-linux-x86_64-musl
-MCP_TRANSPORT=streamable-http \
-HOST=127.0.0.1 \
-PORT=8000 \
-MCP_CONTEXT_ALLOWED_ROOTS="$PWD" \
-MCP_CONTEXT_STATE_DIR="$HOME/.local/state/mcp-context-manager" \
-./mcp-context-manager-0.2.0-linux-x86_64-musl --update
-``` 
-
-The updater defaults to `ueni/mcp_context_manager` when `--update-repo` or
-`MCP_CONTEXT_UPDATE_REPO` is not provided and uses `--update` without extra
-input to fetch the latest release.
-It replaces the running executable and restarts it using the same non-update
-arguments so it continues as the same invocation.
-You can still override with `--update-repo`/`MCP_CONTEXT_UPDATE_REPO` and
-`--update-target`/`MCP_CONTEXT_UPDATE_TARGET`.
-
-Use `--update-version` only when you want to install a specific version.
-
-## Development
-
-Run tests and lint:
-
-```bash
-python3 -m pytest
-python3 -m ruff check .
-```
-
-The test suite is offline by default and uses temporary sample repositories.
+ueni accepted the integrated scope and migration limits on 2026-10-17. The
+untraced integration range `38450b4..a1f6b91` (within `72507fa..a1f6b91`,
+including refresh baseline `38450b4`) has no source issue or linked pull request
+for its integrated feature work. It includes the wiki (`532e108`), PDF companion
+(`4d0d613`), cache/frontier removal (`b5d7880`), operator wiki browser
+(`d776f47`, `ffbfd15`) and persisted bounded caches (`a1f6b91`). Later changes
+are described in the current threat model without extending that acceptance
+record. Future feature work must use a source issue and a linked, reviewed pull
+request.

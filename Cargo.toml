@@ -1,0 +1,64 @@
+[workspace]
+members = [
+  "src/context-core",
+  "src/context-index",
+  "src/context-store",
+  "src/context-testkit",
+  "src/contextd",
+  "xtask",
+]
+resolver = "3"
+
+[workspace.package]
+version = "2.0.0-rc.1"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+repository = "https://github.com/akkodis/mcp-context-manager"
+
+[workspace.dependencies]
+anyhow = "1.0.100"
+axum = "0.8.8"
+heed = { version = "=0.22.1", default-features = false }
+http-body-util = "0.1.4"
+notify = "8"
+postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
+regex = "1.13.1"
+rmcp = { version = "=3.17.0", default-features = false, features = [
+  "macros",
+  "server",
+  "transport-io",
+  "transport-streamable-http-server",
+] }
+schemars = "1.1.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10.9"
+# Tantivy 0.26.1 constrains `lru` to the RustSec-advised 0.16 line. Upstream
+# merged the patched `lru` 0.18.2 in quickwit-oss/tantivy#3034, but has not yet
+# published a compatible release. Keep this immutable revision until the first
+# crates.io Tantivy release containing that upstream change is available.
+tantivy = { git = "https://github.com/quickwit-oss/tantivy.git", rev = "5ca39332002c2c87fb5d2abc707cf527b3319d42" }
+time = { version = "0.3.53", features = ["formatting", "parsing"] }
+tree-sitter = "0.26.11"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-go = "0.25.0"
+tree-sitter-java = "0.23.5"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+tokio = { version = "1.49.0", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio-stream = "0.1.18"
+tokio-util = "0.7.18"
+tower = { version = "0.5.3", features = ["util"] }
+url = "2.5.8"
+uuid = { version = "1.24.0", features = ["v4"] }
+walkdir = "2.5.0"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = "symbols"

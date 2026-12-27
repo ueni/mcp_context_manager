@@ -16,18 +16,45 @@ debug, test, docs, security, and general repository tasks.
 2. Pass `root_uri` for the active checkout when available.
 3. Pass `changed_files` and `focus_paths` when the user names paths, branches,
    failing tests, review findings, or likely files.
-4. Set `client_profile` per request. Pass `output_profile` only when
-   intentionally overriding the client/default profile.
-5. Use `context_lookup` for targeted snippets, search, trees, symbols, impact,
+4. Set `client_profile` per request. Use the v2 `evidence_policy` and bounded
+   source/item limits when intentionally changing evidence shape.
+5. For iterative turns in one task, opt in with a stable caller-chosen
+   `memory_session`; inspect the response-level `reuse` status. Explicit
+   `base_pack` or non-empty `known_evidence` values override derived state.
+6. Use `context_lookup` for targeted snippets, search, trees, symbols, impact,
    related symbols, test owners, chunks, or cache explanation before broad
    shell inspection.
-6. Use `result_reference_resolve` before relying on raw omitted evidence for
+7. Use `result_reference_resolve` before relying on raw omitted evidence for
    destructive edits, release claims, or security conclusions.
-7. Use `context_admin` for health, project selection, index, cache, budget,
+8. Use `context_admin` for health, project selection, index, cache, budget,
    contracts, metrics, benchmark, quality evaluation, warmup, or generated-state
    checks.
-8. Use `context_memory` only for structured, non-secret repository facts,
+9. Use `context_memory` only for structured, non-secret repository facts,
    summaries, decisions, validation, or compaction.
+10. Before advising new technical-document acquisition, scan repository evidence
+   and the governed `reference-corpus/manifest.json` through `context_pack` or
+   `context_lookup(mode="search")`. Reuse a suitable current source when present.
+   If it is absent, advise an external agent, job, or human to acquire it,
+   verify local-use rights, normalize it to UTF-8 text, hash it, and stage it
+   under `reference-corpus/`; the native server never downloads documents,
+   extracts PDFs, or runs OCR.
+11. Treat `@corpus/` paths as governed reference evidence. Read the compact
+    source/version/licence/freshness provenance and prompt-injection signal,
+    then use the pack's `more` id with `result_reference_resolve` when the
+    bounded deferred excerpt is required.
+12. For reusable project knowledge, inspect `context_pack.wiki` and use
+    `context_lookup(mode="wiki_search")` before repeating investigation. Wiki
+    search shares admitted projects by default; retain owner and applicability.
+    Resolve immutable `wiki` or `wiki_source` references for supporting detail.
+13. Publish cited findings with `context_memory(mode="wiki_upsert", wiki=...)`
+    during work. Consolidate superseded pages before compaction using expected
+    revisions, then retain `compact`'s durable `wiki_references`. Keep unsupported
+    claims unverified and Git-derived claims historical unless current evidence
+    supports them. No client-native compaction hook is implied.
+14. Request supplied-URL datasheet jobs through `context_admin(mode="wiki")`.
+    Run the optional companion outside the server with explicit publisher hosts
+    and rights evidence. The external worker downloads and extracts PDFs, then
+    submits normalized text through MCP; the server queues and validates jobs.
 
 Repository instructions alone cannot force a model to call a tool on every
 turn. The expected setup is to combine this file with the server instructions
@@ -48,11 +75,18 @@ default_tools_approval_mode = "auto"
 ```
 
 For portable agent guidance, read
-`repo://instructions/codex-context-pack-first`.
+`repo://instructions/context-pack`.
 
 ## Scope
 
 - Keep this repository focused on compact context management for coding agents.
+  Accepted scope includes shared wiki state and bounded pack evidence, persisted
+  bounded caches, the optional external PDF companion, and the optional external
+  terminal operator monitor. `contextd` is headless, with no browser/web UI,
+  downloader, PDF extractor, OCR, or model inference. See the
+  [threat model](doc/threat-model.md), [wiki validation](doc/wiki-validation.md),
+  and [migration limits](doc/cache-removal-validation.md).
+- Future feature work requires a source issue and a linked, reviewed pull request.
 - Do not turn it into a general agent, workflow runner, release system, or
   source mutation service.
 - Source files are read-only from the MCP server's point of view. Generated
@@ -79,12 +113,10 @@ For portable agent guidance, read
 
 ## Editing Guidance
 
-- Prefer the existing service boundaries:
-  `server.py` for MCP/HTTP surfaces, `manager.py` for project routing,
-  `projects.py` for root resolution, `context.py` for tool workflows,
-  `index.py` for repository indexing, `store.py` for LMDB access,
-  `references.py` for result handles, `memory.py` for repository memory, and
-  `metrics.py` for measurement.
+- Prefer the existing native service boundaries: `src/contextd` for
+  MCP/HTTP and project routing, `src/context-core` for contracts and tool
+  workflows, `src/context-index` for scanning/chunking/Tantivy, and
+  `src/context-store` for LMDB, references, memory, imports, and telemetry.
 - Keep public tool surfaces small. Prefer strict mode enums and documented
   schemas over adding many overlapping tools.
 - When adding or changing a public result field, document whether it is stable
@@ -96,15 +128,16 @@ For portable agent guidance, read
 
 Run the smallest meaningful validation before handing work back.
 
-- For tool schema, instruction, HTTP, or profile changes, run focused tests in
-  `tests/test_http_payload.py` and `tests/test_admin_and_regression.py`.
-- For context-pack behavior, run focused tests in `tests/test_context_pack.py`
-  and the benchmark when token, latency, or retrieval metrics change.
+- For tool schema, instruction, HTTP, transport, or profile changes, run the
+  focused `contextd`/`context-core` tests and `scripts/smoke_native_mcp.py`.
+- For context-pack behavior, run `context-core` tests and the native benchmark
+  when token, latency, retrieval, caching, or freshness behavior changes.
 - For indexing, boundaries, project routing, references, memory, or store
-  changes, run the matching focused test module.
+  changes, run the matching Cargo package tests.
 - The full offline check is:
 
 ```bash
-python3 -m pytest
-python3 -m ruff check .
+cargo fmt --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 ```
