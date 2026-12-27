@@ -609,9 +609,11 @@ without recording hits or modifying expiry or eviction order. Wiki search
 reports bounded omissions through stable `truncated`. Wiki get includes stable
 `history`, `history_truncated` and `citation_references` fields and a diagnostic
 `prompt_injection_signals` field. Markdown citations identify the originating
-checkout archive. If redaction changes a source hash, explicit citation ranges
+checkout archive. Each observed original fingerprint maps to its sanitized
+archive hash, including revisions whose redacted text is identical. If redaction
+changes a source hash, explicit citation ranges
 without an exact mapping are reported as unavailable. Source resolution reports
-its excerpt limit through stable `truncated`. The UI limits displayed lists and text, and loads resource
+both the default line window and excerpt byte limit through stable `truncated`. The UI limits displayed lists and text, and loads resource
 bodies and cache entry values when opened.
 
 ## Redaction and untrusted repository content

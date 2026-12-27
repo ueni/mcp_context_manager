@@ -965,23 +965,70 @@ pub(crate) fn markdown_source_id(owner: &str, path: &str) -> String {
     )
 }
 
+fn markdown_fingerprint_key(source_id: &str, fingerprint: &str) -> String {
+    format!(
+        "wiki:source_fingerprint:{source_id}:{}",
+        sha256_text(fingerprint)
+    )
+}
+
+/// The immutable archive is keyed by redacted content, so different original
+/// fingerprints may legitimately identify the same archive revision.
+pub(crate) fn markdown_archive_hash(
+    store: &StateStore,
+    source_id: &str,
+    fingerprint: &str,
+    original_hash: &str,
+) -> Result<Option<String>> {
+    if let Some(mapping) = store.get_json(&markdown_fingerprint_key(source_id, fingerprint))?
+        && let Some(hash) = mapping["sha256"].as_str()
+    {
+        return Ok(Some(hash.to_owned()));
+    }
+    // Archives written before the fingerprint mapping retain the first
+    // observed fingerprint in their immutable source revision.
+    if store
+        .get_json(&format!("wiki:source_revision:{source_id}:{original_hash}"))?
+        .is_some()
+    {
+        return Ok(Some(original_hash.to_owned()));
+    }
+    Ok(store
+        .iter_json(&format!("wiki:source_revision:{source_id}:"))?
+        .into_iter()
+        .find(|(_, archived)| archived["fingerprint"] == fingerprint)
+        .and_then(|(_, archived)| archived["sha256"].as_str().map(str::to_owned)))
+}
+
 fn put_source(store: &StateStore, source: &Value) -> Result<()> {
     let mut pointer = json!({"source_id":source["source_id"],"sha256":source["sha256"],"freshness":source["freshness"]});
     if let Some(digest) = source.get("corpus_digest") {
         pointer["corpus_digest"] = digest.clone();
     }
-    let current_key = format!(
-        "wiki:source_current:{}",
-        source["source_id"].as_str().unwrap_or_default()
-    );
-    if store.get_json(&current_key)?.as_ref() == Some(&pointer) {
+    let source_id = source["source_id"].as_str().unwrap_or_default();
+    let current_key = format!("wiki:source_current:{source_id}");
+    let mut rows = Vec::new();
+    if source["kind"] == "markdown"
+        && let Some(fingerprint) = source["fingerprint"].as_str()
+    {
+        let key = markdown_fingerprint_key(source_id, fingerprint);
+        let mapping = json!({"sha256":source["sha256"]});
+        if store.get_json(&key)?.as_ref() != Some(&mapping) {
+            rows.push((key, mapping));
+        }
+    }
+    if store.get_json(&current_key)?.as_ref() != Some(&pointer) {
+        let revision_key = source_revision_key(&pointer);
+        let immutable = store
+            .get_json(&revision_key)?
+            .unwrap_or_else(|| source.clone());
+        rows.push((revision_key, immutable));
+        rows.push((current_key, pointer));
+    }
+    if rows.is_empty() {
         return Ok(());
     }
-    let revision_key = source_revision_key(&pointer);
-    let immutable = store
-        .get_json(&revision_key)?
-        .unwrap_or_else(|| source.clone());
-    store.put_json_batch(&[(revision_key, immutable), (current_key, pointer)])
+    store.put_json_batch(&rows)
 }
 
 fn source_documents(owner: &str, repository_id: &str, source: &Value) -> Vec<Value> {
@@ -1098,7 +1145,8 @@ pub(crate) fn resolve_source(store: &StateStore, reference: &Value) -> Result<Va
                     .as_u64()
                     .unwrap_or(start.saturating_add(79) as u64),
             )?;
-            if end < start || end - start > 200 || start > text.lines().count() {
+            let line_count = text.lines().count();
+            if end < start || end - start > 200 || start > line_count {
                 bail!("source range is unavailable or exceeds 201 lines");
             }
             let mut excerpt = text
@@ -1107,7 +1155,8 @@ pub(crate) fn resolve_source(store: &StateStore, reference: &Value) -> Result<Va
                 .take(end - start + 1)
                 .collect::<Vec<_>>()
                 .join("\n");
-            let truncated = excerpt.len() > 8000;
+            let truncated = excerpt.len() > 8000
+                || (reference["end_line"].as_u64().is_none() && end < line_count);
             truncate_string(&mut excerpt, 8000);
             (excerpt, truncated)
         };

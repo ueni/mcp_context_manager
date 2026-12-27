@@ -4889,21 +4889,15 @@ impl ProjectEngine {
             // Markdown is validated against the original fingerprint, while the
             // immutable wiki source revision is hashed after redaction.
             if source["kind"] == "markdown"
-                && source["fingerprint"].is_string()
-                && self
-                    .wiki_store
-                    .get_json(&format!(
-                        "wiki:source_revision:{source_id}:{}",
-                        hash.as_str().unwrap_or_default()
-                    ))?
-                    .is_none()
-                && let Some((_, archived)) = self
-                    .wiki_store
-                    .iter_json(&format!("wiki:source_revision:{source_id}:"))?
-                    .into_iter()
-                    .find(|(_, archived)| archived["fingerprint"] == source["fingerprint"])
+                && let Some(fingerprint) = source["fingerprint"].as_str()
+                && let Some(archive_hash) = wiki::markdown_archive_hash(
+                    &self.wiki_store,
+                    &source_id,
+                    fingerprint,
+                    hash.as_str().unwrap_or_default(),
+                )?
             {
-                hash = archived["sha256"].clone();
+                hash = json!(archive_hash);
             }
             let owner = if source["kind"] == "markdown" {
                 origin
