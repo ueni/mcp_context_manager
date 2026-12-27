@@ -597,6 +597,9 @@ stable additive `state_source` enum selects `stored` (default) or `memory`
 (lookup, Git diff and file metadata). `state_prefix` and `state_key` select
 rows and individual entries within the selected engine. `truncated` reports
 omitted rows, and both previews and opened values use the same redaction.
+Query-derived terms are omitted when a cached query requires redaction. Stored
+continuation timestamps are normalized to the list age and remaining lifetime;
+entry reads report a stable `expired` flag even for retained expired records.
 Memory rows expose stable `type` values `lookup`, `git_diff` and `file`,
 and diagnostic `size_chars` (serialized bytes), `age_ms` and `remaining_ms`
 (null when unavailable or no time-based expiry).
@@ -605,7 +608,10 @@ is unavailable in older checkpoints. Browsing uses read-only cache snapshots
 without recording hits or modifying expiry or eviction order. Wiki search
 reports bounded omissions through stable `truncated`. Wiki get includes stable
 `history`, `history_truncated` and `citation_references` fields and a diagnostic
-`prompt_injection_signals` field. The UI limits displayed lists and text, and loads resource
+`prompt_injection_signals` field. Markdown citations identify the originating
+checkout archive. If redaction changes a source hash, explicit citation ranges
+without an exact mapping are reported as unavailable. Source resolution reports
+its excerpt limit through stable `truncated`. The UI limits displayed lists and text, and loads resource
 bodies and cache entry values when opened.
 
 ## Redaction and untrusted repository content

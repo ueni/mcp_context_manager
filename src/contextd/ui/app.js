@@ -127,7 +127,8 @@ function renderCache(parent, payload, open, filter = "", sort = "age") {
 function renderEntry(parent, result) {
     if (!result.found) text(parent, "p", "Entry expired or no longer cached.");
     else {
-        if (result.value?.expires_at && Date.parse(result.value.expires_at) <= Date.now()) text(parent, "p", "Entry expired.");
+        const expiry = result.value?.expires_at_unix_seconds != null ? result.value.expires_at_unix_seconds * 1000 : Date.parse(result.value?.expires_at);
+        if (result.expired || expiry <= Date.now()) text(parent, "p", "Entry expired.");
         boundedText(parent, "pre", result.value);
     }
 }
@@ -152,6 +153,7 @@ function renderWikiPage(parent, result, resolve) {
     fields(parent, [["Project", result.project_id ?? page.project_id ?? result.reference?.project_id], ["Revision", result.revision ?? result.source?.sha256], ["Status", result.source_status ?? result.status]]);
     if (result.excerpt !== undefined) {
         boundedText(parent, "pre", result.excerpt);
+        if (result.truncated) text(parent, "p", "Source excerpt truncated.");
         return;
     }
     boundedText(parent, "p", page.summary ?? "");
@@ -170,7 +172,12 @@ function renderWikiPage(parent, result, resolve) {
                 continue;
             }
             const location = citation.location ?? source.location;
-            const rangeKeys = source.sha256 === reference.sha256 ? ["start_line", "end_line", "start_byte", "end_byte"] : ["start_line", "end_line"];
+            const rangeKeys = ["start_line", "end_line", "start_byte", "end_byte"];
+            if (source.sha256 !== reference.sha256 && rangeKeys.some(key => location?.[key] != null)) {
+                text(article, "p", "Citation " + citation.source_id + ": exact location unavailable in the redacted source.");
+                boundedText(article, "p", location);
+                continue;
+            }
             for (const key of rangeKeys)
                 if (location?.[key] != null) reference[key] = location[key];
             text(article, "button", "Open citation " + citation.source_id).addEventListener("click", () => resolve(reference));

@@ -4871,14 +4871,17 @@ impl ProjectEngine {
         });
         let history_truncated = history.len() > 100;
         history.truncate(100);
+        let origin = page["project_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.project_id);
         let mut citation_references = Vec::new();
         for source in page["sources"].as_array().into_iter().flatten() {
             let id = source["id"].as_str().unwrap_or_default();
             let source_id = match source["kind"].as_str() {
-                Some("markdown") => wiki::markdown_source_id(
-                    &self.project_id,
-                    source["path"].as_str().unwrap_or_default(),
-                ),
+                Some("markdown") => {
+                    wiki::markdown_source_id(origin, source["path"].as_str().unwrap_or_default())
+                }
                 Some("git") => format!("git-{}", source["commit"].as_str().unwrap_or_default()),
                 _ => id.to_owned(),
             };
@@ -4902,7 +4905,12 @@ impl ProjectEngine {
             {
                 hash = archived["sha256"].clone();
             }
-            citation_references.push(json!({"id":id,"reference":{"kind":"wiki_source","project_id":self.project_id,"repository_id":self.repository_id,"source_id":source_id,"sha256":hash}}));
+            let owner = if source["kind"] == "markdown" {
+                origin
+            } else {
+                &self.project_id
+            };
+            citation_references.push(json!({"id":id,"reference":{"kind":"wiki_source","project_id":owner,"repository_id":self.repository_id,"source_id":source_id,"sha256":hash}}));
         }
         Ok(json!({
             "schema":"agent_wiki.get.v1",
@@ -7029,6 +7037,7 @@ fn state_browser(
     let listing = request.state_key.is_empty();
     let limit = usize::from(request.max_entries);
     let mut matched = 0;
+    let now = OffsetDateTime::now_utc();
     let mut consider = |key: String,
                         kind: &str,
                         size: usize,
@@ -7050,6 +7059,17 @@ fn state_browser(
             return Ok(());
         }
         let safe = browser_redact(value()?);
+        let updated_at = browser_timestamp(&safe, "updated_at");
+        let created_at = browser_timestamp(&safe, "created_at");
+        let expires_at = browser_timestamp(&safe, "expires_at");
+        let age = age.or_else(|| {
+            updated_at
+                .or(created_at)
+                .map(|timestamp| (now - timestamp).whole_milliseconds().max(0) as u64)
+        });
+        let remaining = remaining.or_else(|| {
+            expires_at.map(|timestamp| (timestamp - now).whole_milliseconds().max(0) as u64)
+        });
         let mut preview = safe.to_string();
         if preview.len() > 1000 {
             truncate_string(&mut preview, 1000);
@@ -7059,8 +7079,9 @@ fn state_browser(
             "key": key, "type": kind, "schema": safe.get("schema").cloned().unwrap_or_default(),
             "value_type": if safe.is_object() {"dict"} else if safe.is_array() {"list"} else {"scalar"},
             "size_chars": size, "age_ms": age, "remaining_ms": remaining, "preview": preview,
-            "created_at": safe.get("created_at"), "updated_at": safe.get("updated_at"),
-            "expires_at": safe.get("expires_at"), "status": safe.get("status"), "namespace": safe.get("namespace"),
+            "created_at": created_at.and_then(|timestamp| timestamp.format(&Rfc3339).ok()),
+            "updated_at": updated_at.and_then(|timestamp| timestamp.format(&Rfc3339).ok()),
+            "expires_at": expires_at.and_then(|timestamp| timestamp.format(&Rfc3339).ok()), "status": safe.get("status"), "namespace": safe.get("namespace"),
         }));
         Ok(())
     };
@@ -7133,7 +7154,8 @@ fn state_browser(
     if !listing {
         return Ok(
             json!({"schema":"context_state_browser.v1", "mode":"entry", "project_id":engine.project_id,
-            "generated_state_only":true,"repo_boundary_enforced":true,"key":request.state_key,"found":opened.is_some(),"value":opened}),
+            "generated_state_only":true,"repo_boundary_enforced":true,"key":request.state_key,"found":opened.is_some(),
+            "expired":opened.as_ref().and_then(|value| browser_timestamp(value,"expires_at")).is_some_and(|expiry| expiry <= now),"value":opened}),
         );
     }
     Ok(
@@ -7143,34 +7165,63 @@ fn state_browser(
     )
 }
 
+fn browser_timestamp(value: &Value, field: &str) -> Option<OffsetDateTime> {
+    value[field]
+        .as_str()
+        .and_then(|timestamp| OffsetDateTime::parse(timestamp, &Rfc3339).ok())
+        .or_else(|| {
+            value[format!("{field}_unix_seconds")]
+                .as_i64()
+                .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        })
+}
+
 fn browser_redact(value: Value) -> Value {
     match value {
-        Value::Object(values) => Value::Object(
-            values
-                .into_iter()
-                .map(|(key, value)| {
-                    let safe_key = sanitize_text(&key).0;
-                    let sensitive = matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "password"
-                            | "passwd"
-                            | "token"
-                            | "api_key"
-                            | "api-key"
-                            | "secret"
-                            | "authorization"
-                    );
-                    (
-                        safe_key,
-                        if sensitive {
-                            json!("[REDACTED]")
-                        } else {
-                            browser_redact(value)
-                        },
-                    )
-                })
-                .collect(),
-        ),
+        Value::Object(mut values) => {
+            // Normalized search terms can contain fragments of a secret query
+            // which no longer match the original redaction patterns.
+            if values
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|query| sanitize_text(query).0 != query)
+            {
+                values.remove("terms");
+                if let Some(results) = values.get_mut("results").and_then(Value::as_array_mut) {
+                    for result in results {
+                        if let Some(result) = result.as_object_mut() {
+                            result.remove("terms");
+                        }
+                    }
+                }
+            }
+            Value::Object(
+                values
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let safe_key = sanitize_text(&key).0;
+                        let sensitive = matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "password"
+                                | "passwd"
+                                | "token"
+                                | "api_key"
+                                | "api-key"
+                                | "secret"
+                                | "authorization"
+                        );
+                        (
+                            safe_key,
+                            if sensitive {
+                                json!("[REDACTED]")
+                            } else {
+                                browser_redact(value)
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        }
         Value::Array(values) => Value::Array(values.into_iter().map(browser_redact).collect()),
         Value::String(value) => Value::String(sanitize_text(&value).0),
         other => other,
@@ -10398,6 +10449,98 @@ mod tests {
             assert!(response.contains("REDACTED"));
         }
         assert_eq!(engine.store.get_json("browse:one").unwrap(), Some(value));
+    }
+
+    #[test]
+    fn state_browser_real_search_redacts_query_terms() {
+        let root = tempdir().unwrap();
+        fs::write(
+            root.path().join("notes.txt"),
+            "token validation documentation\n",
+        )
+        .unwrap();
+        let engine = ProjectEngine::build(root.path()).unwrap();
+        let lookup =
+            serde_json::from_value(json!({"mode":"search", "query":"token=veryprivatesecret"}))
+                .unwrap();
+        let original: Value =
+            serde_json::from_slice(&engine.context_lookup(&lookup).unwrap()).unwrap();
+        assert!(
+            original["terms"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("veryprivatesecret"))
+        );
+        assert!(
+            original["results"][0]["terms"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("veryprivatesecret"))
+        );
+        let browse =
+            |args| state_browser(&engine, &serde_json::from_value(args).unwrap(), "now").unwrap();
+        let list = browse(json!({"state_source":"memory","state_prefix":"lookup/"}));
+        assert_eq!(list["entry_count"], 1);
+        let row = &list["rows"][0];
+        assert!(
+            !row["preview"]
+                .as_str()
+                .unwrap()
+                .contains("veryprivatesecret")
+        );
+        assert!(!list.to_string().contains("veryprivatesecret"));
+        let opened = browse(json!({"state_source":"memory","state_key":row["key"]}));
+        assert_eq!(opened["found"], true);
+        assert!(!opened.to_string().contains("veryprivatesecret"));
+        assert!(
+            opened["value"]["query"]
+                .as_str()
+                .unwrap()
+                .contains("REDACTED")
+        );
+        assert!(opened["value"].get("terms").is_none());
+        assert!(opened["value"]["results"][0].get("terms").is_none());
+        let repeated: Value =
+            serde_json::from_slice(&engine.context_lookup(&lookup).unwrap()).unwrap();
+        assert_eq!(repeated["terms"], original["terms"]);
+        assert_eq!(repeated["cache"]["hit"], true);
+    }
+
+    #[test]
+    fn state_browser_retained_continuation_expiry_and_age() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("notes.txt"), "continuation marker\n").unwrap();
+        let engine = ProjectEngine::build(root.path()).unwrap();
+        let request = serde_json::from_value(
+            json!({"prompt":"continuation marker", "memory_session":"browse-expiry"}),
+        )
+        .unwrap();
+        engine.context_pack(&request).unwrap();
+        let key = continuation_state_key("default", "browse-expiry");
+        let mut record = engine.store.get_json(&key).unwrap().unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        record["updated_at_unix_seconds"] = json!(now - 120);
+        record["expires_at_unix_seconds"] = json!(now + 60);
+        engine.store.put_json(&key, &record).unwrap();
+        let browse =
+            |args| state_browser(&engine, &serde_json::from_value(args).unwrap(), "now").unwrap();
+        let list = browse(json!({"state_prefix":key}));
+        let row = &list["rows"][0];
+        assert!(row["age_ms"].as_u64().unwrap() >= 120_000);
+        assert!(row["remaining_ms"].as_u64().unwrap() > 0);
+        assert!(row["updated_at"].is_string());
+        assert!(row["expires_at"].is_string());
+        assert_eq!(browse(json!({"state_key":key}))["expired"], false);
+        record["expires_at_unix_seconds"] = json!(now - 1);
+        engine.store.put_json(&key, &record).unwrap();
+        let opened = browse(json!({"state_key":key}));
+        assert_eq!(opened["found"], true);
+        assert_eq!(opened["expired"], true);
+        assert_eq!(
+            browse(json!({"state_prefix":key}))["rows"][0]["remaining_ms"],
+            0
+        );
+        assert_eq!(engine.store.get_json(&key).unwrap(), Some(record));
     }
 
     #[test]

@@ -297,3 +297,32 @@ test("issue59 browse uses selected project and loads entries and resources on de
     await ids["browse-list"].querySelector("button").events.click();
     assert.match(ids["browse-detail"].textContent, /resource body/);
 });
+
+
+test("issue59 retained expired continuation and server-truncated excerpt are visible", () => {
+    const {renderEntry, renderWikiPage} = require(path.join(ui, "app.js"));
+    const {ids} = operatorDocument();
+    renderEntry(ids.details, {found: true, expired: true, value: {expires_at_unix_seconds: 1}});
+    assert.match(ids.details.textContent, /Entry expired/);
+    ids.details.replaceChildren();
+    renderEntry(ids.details, {found: true, value: {expires_at_unix_seconds: 1}});
+    assert.match(ids.details.textContent, /Entry expired/);
+    ids.details.replaceChildren();
+    renderWikiPage(ids.details, {status: "resolved", excerpt: "a".repeat(8000), truncated: true}, () => {});
+    assert.match(ids.details.textContent, /Source excerpt truncated/);
+});
+
+test("issue59 a redacted archive with unmapped citation ranges never opens an unrelated excerpt", () => {
+    const {renderWikiPage} = require(path.join(ui, "app.js"));
+    const {ids} = operatorDocument();
+    const reference = {kind: "wiki_source", source_id: "source", sha256: "redacted"};
+    let opened = false;
+    for (const location of [{start_byte: 9000, end_byte: 9100}, {start_line: 100, end_line: 102}]) {
+        ids.details.replaceChildren();
+        renderWikiPage(ids.details, {page: {claims: [{citations: [{source_id: "source", location}]}],
+            sources: [{id: "source", sha256: "original"}]}, citation_references: [{id: "source", reference}]}, () => { opened = true; });
+        assert.match(ids.details.textContent, /exact location unavailable in the redacted source/);
+        assert.equal(ids.details.querySelectorAll("button").length, 0);
+    }
+    assert.equal(opened, false);
+});

@@ -1070,49 +1070,54 @@ pub(crate) fn resolve_source(store: &StateStore, reference: &Value) -> Result<Va
     if sha256_text(text) != hash {
         bail!("source integrity check failed");
     }
-    let excerpt = if reference.get("start_byte").is_some() || reference.get("end_byte").is_some() {
-        let start = usize::try_from(
-            reference["start_byte"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("source start_byte must be an unsigned offset"))?,
-        )?;
-        let end = usize::try_from(
-            reference["end_byte"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("source end_byte must be an unsigned offset"))?,
-        )?;
-        if end < start || end - start > 8000 {
-            bail!("source byte range must contain at most 8000 bytes");
-        }
-        text.get(start..end)
-            .ok_or_else(|| anyhow!("source byte range is outside UTF-8 boundaries"))?
-            .to_owned()
-    } else {
-        let start = usize::try_from(reference["start_line"].as_u64().unwrap_or(1).max(1))?;
-        let end = usize::try_from(
-            reference["end_line"]
-                .as_u64()
-                .unwrap_or(start.saturating_add(79) as u64),
-        )?;
-        if end < start || end - start > 200 || start > text.lines().count() {
-            bail!("source range is unavailable or exceeds 201 lines");
-        }
-        let mut excerpt = text
-            .lines()
-            .skip(start - 1)
-            .take(end - start + 1)
-            .collect::<Vec<_>>()
-            .join("\n");
-        truncate_string(&mut excerpt, 8000);
-        excerpt
-    };
+    let (excerpt, truncated) =
+        if reference.get("start_byte").is_some() || reference.get("end_byte").is_some() {
+            let start = usize::try_from(
+                reference["start_byte"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("source start_byte must be an unsigned offset"))?,
+            )?;
+            let end = usize::try_from(
+                reference["end_byte"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("source end_byte must be an unsigned offset"))?,
+            )?;
+            if end < start || end - start > 8000 {
+                bail!("source byte range must contain at most 8000 bytes");
+            }
+            (
+                text.get(start..end)
+                    .ok_or_else(|| anyhow!("source byte range is outside UTF-8 boundaries"))?
+                    .to_owned(),
+                false,
+            )
+        } else {
+            let start = usize::try_from(reference["start_line"].as_u64().unwrap_or(1).max(1))?;
+            let end = usize::try_from(
+                reference["end_line"]
+                    .as_u64()
+                    .unwrap_or(start.saturating_add(79) as u64),
+            )?;
+            if end < start || end - start > 200 || start > text.lines().count() {
+                bail!("source range is unavailable or exceeds 201 lines");
+            }
+            let mut excerpt = text
+                .lines()
+                .skip(start - 1)
+                .take(end - start + 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let truncated = excerpt.len() > 8000;
+            truncate_string(&mut excerpt, 8000);
+            (excerpt, truncated)
+        };
     source
         .as_object_mut()
         .ok_or_else(|| anyhow!("invalid stored source record"))?
         .remove("text");
     let signals = sanitize_text(&format!("{source}\n{excerpt}")).2;
     Ok(
-        json!({"schema":"agent_wiki.source.v1","status":"resolved","source":source,"excerpt":excerpt,"reference":reference,"prompt_injection_signals":signals}),
+        json!({"schema":"agent_wiki.source.v1","status":"resolved","source":source,"excerpt":excerpt,"truncated":truncated,"reference":reference,"prompt_injection_signals":signals}),
     )
 }
 
@@ -1414,6 +1419,36 @@ fn compact_applicability(page: &Value) -> Value {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn source_resolution_reports_excerpt_truncation() {
+        let fixture = tempdir().unwrap();
+        let store = StateStore::open(fixture.path()).unwrap();
+        let text = format!("{}\nshort", "a".repeat(9000));
+        let hash = sha256_text(&text);
+        let source = json!({"source_id":"long-line","sha256":hash,"text":text});
+        put_source(&store, &source).unwrap();
+        let long = resolve_source(
+            &store,
+            &json!({"source_id":"long-line","sha256":hash,"start_line":1,"end_line":1}),
+        )
+        .unwrap();
+        assert_eq!(long["excerpt"].as_str().unwrap().len(), 8000);
+        assert_eq!(long["truncated"], true);
+        let short = resolve_source(
+            &store,
+            &json!({"source_id":"long-line","sha256":hash,"start_line":2,"end_line":2}),
+        )
+        .unwrap();
+        assert_eq!(short["excerpt"], "short");
+        assert_eq!(short["truncated"], false);
+        let byte_range = resolve_source(
+            &store,
+            &json!({"source_id":"long-line","sha256":hash,"start_byte":0,"end_byte":8000}),
+        )
+        .unwrap();
+        assert_eq!(byte_range["truncated"], false);
+    }
 
     #[test]
     fn governed_datasheets_are_reused_without_acquisition_and_old_citations_survive_changes() {
@@ -1896,6 +1931,21 @@ mod tests {
 
         let first = publish(&main, None, "quasarwiki main-only timeout is 400ms");
         let first_revision = first["revision"].as_str().unwrap().to_owned();
+        let request =
+            serde_json::from_value(json!({"mode":"wiki_get", "path":"quasarwiki"})).unwrap();
+        let page: Value =
+            serde_json::from_slice(&feature.context_lookup(&request).unwrap()).unwrap();
+        let reference = &page["citation_references"][0]["reference"];
+        assert_eq!(reference["project_id"], "main-checkout");
+        assert_eq!(
+            reference["source_id"],
+            markdown_source_id("main-checkout", "policy.md")
+        );
+        let request = serde_json::from_value(json!({"reference":reference})).unwrap();
+        let resolved: Value =
+            serde_json::from_slice(&feature.result_reference_resolve(&request).unwrap()).unwrap();
+        assert_eq!(resolved["status"], "resolved");
+        assert_eq!(resolved["excerpt"], "Quasar policy applies on main.");
         let on_feature = hub
             .search_for_checkout("quasarwiki", None, Some("feature-checkout"), 10, false)
             .unwrap();
