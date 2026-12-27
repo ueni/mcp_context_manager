@@ -475,14 +475,7 @@ label small {
     grid-template-columns: 1fr;
   }
   aside {
-    position: fixed;
-    inset: 0 25% 0 0;
-    z-index: 20;
     display: none;
-  }
-  aside.open {
-    display: flex;
-    box-shadow: var(--shadow);
   }
   .menu {
     display: block;
@@ -684,4 +677,15 @@ body {
 .field {
   display: grid;
   gap: 6px;
+}
+
+.navigation-overlay {
+  place-items: stretch start;
+}
+.mobile-navigation {
+  width: min(320px, 85vw);
+  max-height: 100%;
+  height: 100%;
+  border-radius: 0;
+  background: var(--sunk);
 }

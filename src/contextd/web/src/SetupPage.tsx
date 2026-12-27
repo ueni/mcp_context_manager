@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
-import { setup, validHttps, type SetupFields } from "./setup";
+import { setup, validHttps, networkHostname, type SetupFields } from "./setup";
 const initial: SetupFields = {
   root: "",
   repository: "",
@@ -57,10 +57,7 @@ export function SetupPage({
     Number(values.port) > 65535
   )
     errors.port = "Enter an integer from 1 to 65535.";
-  if (
-    values.reach === "network" &&
-    !/^[a-zA-Z0-9][a-zA-Z0-9.-]*$/.test(values.host)
-  )
+  if (values.reach === "network" && !networkHostname(values.host))
     errors.host = "Enter a network hostname or IPv4 address.";
   if (values.reach === "network" && !validHttps(values.publicBase, true))
     errors.publicBase = "Enter a public HTTPS origin for MCP metadata.";

@@ -1,3 +1,11 @@
+export function networkHostname(value: string): string | undefined {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9.-]*$/.test(value)) return undefined;
+  try {
+    return new URL(`http://${value}`).hostname;
+  } catch {
+    return undefined;
+  }
+}
 export function validHttps(value: string, originOnly: boolean) {
   try {
     const url = new URL(value);
@@ -62,14 +70,16 @@ export function setup({
   port = String(Number(port));
   const originPort = port === "80" ? "" : ":" + port;
   const network = reach === "network";
-  if (network && !/^[a-zA-Z0-9][a-zA-Z0-9.-]*$/.test(host))
+  const normalizedHost = networkHostname(host);
+  if (network && !normalizedHost)
     throw new Error("Enter a network hostname or IPv4 address.");
   if (
     network &&
     (!validHttps(publicBase, true) || !validHttps(authorizationServer, false))
   )
     throw new Error("Enter valid HTTPS metadata URLs.");
-  const hosts = ["localhost", "127.0.0.1", ...(network ? [host] : [])];
+  const networkHost = normalizedHost ?? "127.0.0.1";
+  const hosts = ["localhost", "127.0.0.1", ...(network ? [networkHost] : [])];
   const origins = [
     ...hosts.map((host) => "http://" + host + originPort),
     ...(network ? [new URL(publicBase).origin] : []),
@@ -113,7 +123,8 @@ export function setup({
       ...new Set([...allowedHosts, "127.0.0.1:8000"]),
     ].join(","),
   };
-  const url = "http://" + (network ? host : "127.0.0.1") + originPort + "/mcp";
+  const url =
+    "http://" + (network ? networkHost : "127.0.0.1") + originPort + "/mcp";
   return {
     "Environment file": Object.entries(env)
       .map(([k, v]) => k + "=" + quote(v))

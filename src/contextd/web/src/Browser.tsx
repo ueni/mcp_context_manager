@@ -10,16 +10,17 @@ import {
 } from "./api";
 import { size, duration } from "./format";
 const limit = 100;
-function cacheSummary(row: Payload) {
+function cacheSummary(row: Payload, authoritativeExpiry?: boolean) {
   const parts = [row.type ?? row.namespace ?? row.schema, size(row.size_chars)];
   if (row.type !== "file") {
     if (row.age_ms != null) parts.push(`${duration(row.age_ms)} ago`);
     else if (row.updated_at ?? row.created_at)
       parts.push(row.updated_at ?? row.created_at);
-    if (expired(row)) parts.push("Expired");
+    if (authoritativeExpiry ?? expired(row)) parts.push("Expired");
     else if (row.remaining_ms != null)
       parts.push(`Expires in ${duration(row.remaining_ms)}`);
     else if (row.type === "git_diff") parts.push("Until the file changes");
+    else if (authoritativeExpiry === false) parts.push("Not expired");
     else if (row.expires_at) parts.push(`Expires ${row.expires_at}`);
   }
   return parts.filter(Boolean).join(" · ");
@@ -365,6 +366,8 @@ export function Browser({
     }
     priorEntry.current = entry;
   }, [entry]);
+  const selectedExpiry =
+    typeof detail.data?.expired === "boolean" ? detail.data.expired : undefined;
   const select = (value: string) => {
     onEntry(value);
   };
@@ -471,7 +474,8 @@ export function Browser({
             {wikiStatus.data && (
               <p>
                 Generation {wikiStatus.data.generation} ·{" "}
-                {wikiStatus.data.chunk_count} sections
+                {wikiStatus.data.chunk_count} sections · Source refresh:{" "}
+                {wikiStatus.data.source_refresh?.status ?? "Unavailable"}
               </p>
             )}
           </div>
@@ -507,9 +511,18 @@ export function Browser({
                     <b>{r.title ?? r.name ?? r.key ?? r.page_id}</b>
                     <small>
                       {page === "cache"
-                        ? cacheSummary(r)
-                        : (r.description ?? r.summary ?? r.source_status)}
+                        ? cacheSummary(
+                            r,
+                            selectedKey === key(r) ? selectedExpiry : undefined,
+                          )
+                        : (r.description ?? r.summary)}
                     </small>
+                    {page === "wiki" && (
+                      <small>
+                        Project: {r.project_id ?? "Unavailable"} · Freshness:{" "}
+                        {r.source_status ?? "Unavailable"}
+                      </small>
+                    )}
                     {page === "cache" && r.preview && (
                       <small>{String(r.preview).slice(0, 200)}</small>
                     )}
@@ -544,7 +557,11 @@ export function Browser({
               (page === "cache" ? (
                 <>
                   <h2>{selection.key}</h2>
-                  {selected && <p className="mute">{cacheSummary(selected)}</p>}
+                  {selected && (
+                    <p className="mute">
+                      {cacheSummary(selected, selectedExpiry)}
+                    </p>
+                  )}
                   {!detail.data.found ? (
                     <p>Entry expired or no longer cached.</p>
                   ) : (

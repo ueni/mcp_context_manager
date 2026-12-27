@@ -6,6 +6,66 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sha2::{Digest, Sha256};
+
+// CSP uses base64-encoded SHA-256 digests. Encode the digest without adding a
+// Rust dependency for this test.
+fn csp_hash(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::new();
+    for chunk in Sha256::digest(bytes).chunks(3) {
+        let bits = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for (index, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            encoded.push(if index > chunk.len() {
+                '='
+            } else {
+                char::from(ALPHABET[((bits >> shift) & 63) as usize])
+            });
+        }
+    }
+    format!("'sha256-{encoded}'")
+}
+
+fn assert_interaction_styles(bundle: &str, headers: &str) {
+    let policy = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-security-policy: "))
+        .unwrap();
+    let style_policy = policy
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("style-src "))
+        .unwrap();
+    let mut hashes = Vec::new();
+    // Vite preserves the template literals for the pinned React Aria injected
+    // styles. Resolve the one interpolated attribute name from the bundle,
+    // and hash the actual trimmed stylesheet text. Fail closed if its shape changes.
+    for template in bundle.split(".textContent=`").skip(1) {
+        let (stylesheet, _) = template.split_once("`.trim()").unwrap();
+        let stylesheet = if let Some((before, expression)) = stylesheet.split_once("${") {
+            let (variable, after) = expression.split_once('}').unwrap();
+            assert!(bundle.contains(&format!("{variable}=\"data-react-aria-pressable\"")));
+            format!("{before}data-react-aria-pressable{after}")
+        } else {
+            stylesheet.to_owned()
+        };
+        assert!(!stylesheet.contains("${"));
+        assert!(!stylesheet.contains('\\'));
+        hashes.push(csp_hash(stylesheet.trim().as_bytes()));
+    }
+    assert_eq!(hashes.len(), 2, "React Aria interaction styles changed");
+    let allowed: Vec<_> = style_policy
+        .split_whitespace()
+        .filter(|part| part.starts_with("'sha256-"))
+        .collect();
+    assert_eq!(allowed.len(), hashes.len());
+    for hash in hashes {
+        assert!(allowed.contains(&hash.as_str()), "missing CSP hash {hash}");
+    }
+}
+
 struct Server(Child);
 
 impl Drop for Server {
@@ -131,6 +191,10 @@ fn web_ui_http() {
                 std::fs::read(file).unwrap(),
                 "{path}"
             );
+            if path == "/ui/" {
+                let bundle = std::fs::read_to_string(dist.join("app.js")).unwrap();
+                assert_interaction_styles(&bundle, headers);
+            }
             for header in [
                 format!("content-type: {content_type}"),
                 "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o=' 'sha256-gYiS/BvZvRcK27JIXTuwhZ3hs2+VJ1X+2gUlE+farlg='; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".to_owned(),

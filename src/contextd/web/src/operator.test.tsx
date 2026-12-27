@@ -11,7 +11,14 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./main";
 import { Api, Discovery, expired, projectDetails } from "./api";
-import { measurement, pruneResult, size } from "./format";
+import {
+  duration,
+  measurement,
+  number,
+  pruneResult,
+  size,
+  watcherState,
+} from "./format";
 import { setup } from "./setup";
 import { readFileSync, readdirSync } from "node:fs";
 import { gzipSync } from "node:zlib";
@@ -324,30 +331,108 @@ it("shows hostile tool names as text", async () => {
   await screen.findByRole("heading", { name: hostile });
   expect(document.querySelector("img")).toBeNull();
 });
-it("formats measurements and sizes", () => {
-  expect(size(2303402)).toBe("2.3 MB");
-  expect(size(null)).toBe("Unavailable");
-  expect(size(0)).toBe("0 B");
-  expect(
-    measurement({
-      key: "quality.noise_ratio",
-      status: "insufficient",
-      current: null,
-    }),
-  ).toEqual({
-    label: "Unneeded results",
-    state: "Not enough data",
-    value: "Unavailable",
+it("formats every measurement label, unit, status, and missing value", () => {
+  const checks = [
+    [
+      "telemetry.context_pack.samples",
+      "Context packs measured",
+      "requests",
+      1234,
+      "1,234",
+    ],
+    [
+      "tokens.context_pack.compression_factor_est",
+      "Compression",
+      "factor",
+      2.34,
+      "2.3 × smaller",
+    ],
+    [
+      "tokens.context_pack.saved_est",
+      "Tokens saved",
+      "tokens_est",
+      12345,
+      "12,345",
+    ],
+    [
+      "quality.required_anchor_recall",
+      "Relevant files found",
+      "ratio",
+      0.875,
+      "88%",
+    ],
+    ["quality.noise_ratio", "Unneeded results", "ratio", 0.5, "50%"],
+  ] as const;
+  for (const [key, label, unit, current, value] of checks) {
+    for (const [status, state] of [
+      ["pass", "Good"],
+      ["fail", "Needs attention"],
+      ["insufficient", "Not enough data"],
+      ["unknown", "Unavailable"],
+    ]) {
+      expect(measurement({ key, unit, current, status })).toEqual({
+        label,
+        state,
+        value,
+      });
+      for (const missing of [null, undefined])
+        expect(measurement({ key, unit, current: missing, status })).toEqual({
+          label,
+          state,
+          value: "Unavailable",
+        });
+    }
+  }
+  expect(measurement({ key: "new.metric", current: 0 })).toEqual({
+    label: "new.metric",
+    state: "Unavailable",
+    value: "0",
   });
-  expect(
-    measurement({
-      key: "quality.noise_ratio",
-      status: "fail",
-      current: 0.5,
-      unit: "ratio",
-    }).value,
-  ).toBe("50%");
+});
+it("formats every watcher state and size boundary", () => {
+  for (const [state, wording] of [
+    ["healthy", "Watching for file changes"],
+    ["starting", "File watcher is starting"],
+    ["failed", "File watcher failed"],
+    ["unloaded", "Not loaded"],
+    ["unknown", "File watcher status unavailable"],
+    [null, "File watcher status unavailable"],
+    [undefined, "File watcher status unavailable"],
+  ])
+    expect(watcherState(state)).toBe(wording);
+  for (const [bytes, wording] of [
+    [0, "0 B"],
+    [999, "999 B"],
+    [1000, "1 KB"],
+    [1500, "1.5 KB"],
+    [1000000, "1 MB"],
+    [2303402, "2.3 MB"],
+    [1000000000, "1 GB"],
+    [1500000000, "1.5 GB"],
+    [null, "Unavailable"],
+    [undefined, "Unavailable"],
+  ])
+    expect(size(bytes)).toBe(wording);
+  expect(number(1234)).toBe("1,234");
+  expect(number(null)).toBe("Unavailable");
+  expect(number(undefined)).toBe("Unavailable");
+  for (const [ms, wording] of [
+    [0, "0 s"],
+    [59000, "59 s"],
+    [60000, "1 min"],
+    [3600000, "1 h"],
+    [86400000, "1 d"],
+  ] as const)
+    expect(duration(ms)).toBe(wording);
   expect(pruneResult({})).toBe("Nothing to remove.");
+  expect(pruneResult({ lookup_removed: 1 })).toBe("Removed 1 expired entry.");
+  expect(
+    pruneResult({
+      lookup_removed: 1,
+      deferred_removed: 2,
+      reference_removed: 3,
+    }),
+  ).toBe("Removed 6 expired entries.");
 });
 const fields = {
   root: "/home/user/my repos",
@@ -701,4 +786,161 @@ it("takes the operator from an observed watcher failure to project status", asyn
   );
   fireEvent.click(screen.getByRole("link", { name: "Open project" }));
   await screen.findByRole("heading", { name: hostile });
+});
+
+it("uses authoritative cache expiry in both the selected row and reader", async () => {
+  handler = (args) =>
+    args.mode === "state_browser" && !args.state_key
+      ? {
+          rows: [
+            {
+              key: hostile,
+              type: "lookup",
+              size_chars: 10,
+              expires_at: "2000-01-01",
+            },
+          ],
+        }
+      : mock(args);
+  mount("#cache/a");
+  const row = await within(
+    await screen.findByRole("listbox", { name: "cache entries" }),
+  ).findByRole("option");
+  expect(row.textContent).toContain("Expired");
+  await userEvent.click(row);
+  await screen.findByText(/"text":/);
+  expect(row.textContent).not.toContain("Expired");
+  expect(screen.queryByText(/· Expired/)).toBeNull();
+  expect(screen.queryByText("Entry expired.")).toBeNull();
+  expect(screen.getAllByText(/Not expired/)).toHaveLength(2);
+});
+
+it("normalizes network hostnames to the browser's serialized origin", () => {
+  const host = "Server.Local";
+  const origin = new URL(`http://${host}:8000`).origin;
+  const result = setup({ ...fields, reach: "network", host });
+  for (const output of [
+    "Environment file",
+    "systemd user unit",
+    "Docker Compose",
+  ] as const) {
+    expect(result[output]).toContain(origin);
+    expect(result[output]).toContain("server.local:8000");
+    expect(result[output]).not.toContain(host);
+  }
+  for (const output of ["Codex", "Claude Code", "Generic MCP client"] as const)
+    expect(result[output]).toContain(`${origin}/mcp`);
+});
+
+it("shows wiki refresh failures and distinguishes matching titles by owner and freshness", async () => {
+  handler = (args) =>
+    args.mode === "wiki" && args.action === "status"
+      ? { generation: 1, chunk_count: 2, source_refresh: { status: "failed" } }
+      : args.mode === "wiki_search" && args.wiki_scope === "all_authorized"
+        ? {
+            results: [
+              {
+                page_id: "same",
+                project_id: "a",
+                title: "Shared title",
+                summary: "Same summary",
+                source_status: "current",
+              },
+              {
+                page_id: "same",
+                project_id: "b",
+                title: "Shared title",
+                summary: "Same summary",
+                source_status: "historical",
+              },
+            ],
+          }
+        : mock(args);
+  mount("#wiki/a");
+  await screen.findByText(/Source refresh: failed/);
+  fireEvent.change(screen.getByLabelText("Scope"), {
+    target: { value: "all_authorized" },
+  });
+  const rows = await screen.findAllByText("Shared title");
+  expect(rows).toHaveLength(2);
+  const options = within(
+    screen.getByRole("listbox", { name: "wiki entries" }),
+  ).getAllByRole("option");
+  expect(options[0].textContent).toContain("Project: a · Freshness: current");
+  expect(options[1].textContent).toContain(
+    "Project: b · Freshness: historical",
+  );
+});
+
+for (const page of ["overview", "project"])
+  it(`reports and retries an initial active-project failure on ${page}`, async () => {
+    handler = (args) => {
+      if (args.mode === "active_projects") throw Error("active request failed");
+      return mock(args);
+    };
+    mount(`#${page}/a`);
+    await screen.findByText(
+      /Active projects unavailable:.*active request failed/,
+    );
+    expect(
+      screen.queryByText("The server is running and everything looks good"),
+    ).toBeNull();
+    expect(screen.queryByText("Not loaded")).toBeNull();
+    expect(screen.queryByText("Checking project…")).toBeNull();
+    if (page === "overview")
+      expect(
+        within(screen.getByRole("row", { name: /Beta/ })).getByText(
+          "Unavailable",
+        ),
+      ).toBeTruthy();
+    else expect(screen.getByText("Project status unavailable")).toBeTruthy();
+    handler = mock;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry project status" }),
+    );
+    if (page === "overview")
+      await screen.findByText(
+        "The server is running and everything looks good",
+      );
+    else await screen.findByText("Up to date");
+    expect(screen.queryByText(/Active projects unavailable/)).toBeNull();
+  });
+
+it("contains keyboard focus in mobile navigation and restores it on dismissal", async () => {
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn((query: string) => ({
+      matches: query.includes("max-width"),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })),
+  );
+  mount();
+  await screen.findByText("The server is running and everything looks good");
+  const user = userEvent.setup();
+  const trigger = screen.getByRole("button", { name: "Menu" });
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: "Navigation" });
+  const close = within(dialog).getByRole("button", { name: "Close menu" });
+  await waitFor(() => expect(document.activeElement).toBe(close));
+  for (const theme of ["light", "dark"]) {
+    document.documentElement.dataset.theme = theme;
+    const result = await axe.run(document, {
+      rules: { "color-contrast": { enabled: true } },
+    });
+    expect(result.violations.map((v) => v.id)).toEqual([]);
+  }
+  for (let i = 0; i < 12; i++) {
+    await user.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  }
+  await user.keyboard("{Escape}");
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull(),
+  );
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("button", { name: "Close menu" }));
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
 });

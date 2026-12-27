@@ -272,6 +272,7 @@ export function App() {
   const project = projects.find((p) => p.project_id === id);
   const old =
     !online ||
+    active.isError ||
     [diagnostics, catalog, active, usage, details].some(
       (q) =>
         q.isError &&
@@ -280,6 +281,7 @@ export function App() {
   const navigate = (next: Page, projectId = id) => {
     location.hash = href(next, projectId);
     setCurrent(route());
+    setMobile(false);
     setMessage(undefined);
   };
   async function run(action: Action) {
@@ -347,9 +349,8 @@ export function App() {
         a.mode === "monitor_usage"
           ? Boolean(usage.data) &&
             (a.action === "enable") !== Boolean(usage.data?.enabled)
-          : loaded
-            ? a.label !== "Load project"
-            : a.label === "Load project",
+          : Boolean(active.data) &&
+            (loaded ? a.label !== "Load project" : a.label === "Load project"),
       )
       .map((a) => ({ label: a.label, kind: "Action", run: () => invoke(a) })),
   ].filter((item) => item.label.toLowerCase().includes(search.toLowerCase()));
@@ -407,75 +408,90 @@ export function App() {
     metrics = report?.metrics,
     freshness = metrics?.index_freshness;
   const watcherFailed = freshness?.watcher?.status === "failed";
+  const activeError = active.isError && (
+    <div className="note" role="alert">
+      <p>Active projects unavailable: {errorText(active.error)}.</p>
+      <button
+        className="btn"
+        disabled={active.isFetching}
+        onClick={() => void active.refetch()}
+      >
+        Retry project status
+      </button>
+    </div>
+  );
+  const navigation = (
+    <>
+      <div className="brand">[·] Context Manager</div>
+      <nav aria-label="Server">
+        <h3>Server</h3>
+        {(["overview", "tools", "setup"] as Page[]).map((p) => (
+          <a
+            key={p}
+            href={href(p, id)}
+            onClick={() => setMobile(false)}
+            aria-current={page === p ? "page" : undefined}
+          >
+            {pages[p]}
+          </a>
+        ))}
+      </nav>
+      <MenuTrigger>
+        <Button
+          className="switch"
+          aria-label={`Switch project, ${project?.name ?? id}`}
+        >
+          <span>
+            <small>Project</small>
+            <b>{project?.name ?? id}</b>
+          </span>
+          <span aria-hidden="true">⌄</span>
+        </Button>
+        <Popover className="project-menu">
+          <Menu
+            aria-label="Projects"
+            onAction={(key) =>
+              navigate(
+                projectPages.includes(page) ? page : "project",
+                String(key),
+              )
+            }
+          >
+            {projects.map((p) => (
+              <MenuItem className="row" id={p.project_id} key={p.project_id}>
+                {p.name}
+              </MenuItem>
+            ))}
+          </Menu>
+        </Popover>
+      </MenuTrigger>
+      <nav aria-label="Project">
+        {(["project", "cache", "wiki"] as Page[]).map((p) => (
+          <a
+            key={p}
+            href={href(p, id)}
+            onClick={() => setMobile(false)}
+            aria-current={page === p ? "page" : undefined}
+          >
+            {pages[p]}
+          </a>
+        ))}
+      </nav>
+      <div className="foot">
+        <span className="mute">{config?.version}</span>
+        <Theme />
+      </div>
+    </>
+  );
   return (
     <div className="app min-h-screen bg-background text-foreground">
-      <aside className={mobile ? "open" : ""}>
-        <div className="brand">[·] Context Manager</div>
-        <button className="btn menu" onClick={() => setMobile(false)}>
-          Close menu
-        </button>
-        <nav aria-label="Server">
-          <h3>Server</h3>
-          {(["overview", "tools", "setup"] as Page[]).map((p) => (
-            <a
-              key={p}
-              href={href(p, id)}
-              aria-current={page === p ? "page" : undefined}
-            >
-              {pages[p]}
-            </a>
-          ))}
-        </nav>
-        <MenuTrigger>
-          <Button
-            className="switch"
-            aria-label={`Switch project, ${project?.name ?? id}`}
-          >
-            <span>
-              <small>Project</small>
-              <b>{project?.name ?? id}</b>
-            </span>
-            <span aria-hidden="true">⌄</span>
-          </Button>
-          <Popover className="project-menu">
-            <Menu
-              aria-label="Projects"
-              onAction={(key) =>
-                navigate(
-                  projectPages.includes(page) ? page : "project",
-                  String(key),
-                )
-              }
-            >
-              {projects.map((p) => (
-                <MenuItem className="row" id={p.project_id} key={p.project_id}>
-                  {p.name}
-                </MenuItem>
-              ))}
-            </Menu>
-          </Popover>
-        </MenuTrigger>
-        <nav aria-label="Project">
-          {(["project", "cache", "wiki"] as Page[]).map((p) => (
-            <a
-              key={p}
-              href={href(p, id)}
-              aria-current={page === p ? "page" : undefined}
-            >
-              {pages[p]}
-            </a>
-          ))}
-        </nav>
-        <div className="foot">
-          <span className="mute">{config?.version}</span>
-          <Theme />
-        </div>
-      </aside>
+      <aside>{!mobile && navigation}</aside>
       <main ref={heading} tabIndex={-1}>
         <div className="top">
           <button
             className="btn menu"
-            onClick={() => setMobile(!mobile)}
+            onClick={() => setMobile(true)}
+            aria-haspopup="dialog"
             aria-expanded={mobile}
           >
             Menu
@@ -526,6 +542,7 @@ export function App() {
                   projects · {active.data?.count ?? "—"} loaded
                 </p>
               </header>
+              {activeError}
               {findings.map((f) => (
                 <div key={f} className="note">
                   <p>{f}</p>
@@ -585,13 +602,17 @@ export function App() {
                           <a href={href("project", p.project_id)}>{p.name}</a>
                         </td>
                         <td>
-                          {p.project_id === "default"
-                            ? activeProjects.some(isDefault)
-                              ? "Loaded"
-                              : "Not loaded"
-                            : activeIds.has(p.project_id)
-                              ? "Loaded"
-                              : "Not loaded"}
+                          {!active.data
+                            ? active.isError
+                              ? "Unavailable"
+                              : "Checking…"
+                            : p.project_id === "default"
+                              ? activeProjects.some(isDefault)
+                                ? "Loaded"
+                                : "Not loaded"
+                              : activeIds.has(p.project_id)
+                                ? "Loaded"
+                                : "Not loaded"}
                         </td>
                       </tr>
                     ))}
@@ -625,7 +646,9 @@ export function App() {
                     {details.isError
                       ? "Project data failed to load."
                       : !active.data
-                        ? "Checking project…"
+                        ? active.isError
+                          ? "Project status unavailable"
+                          : "Checking project…"
                         : !loaded
                           ? "Not loaded"
                           : freshness?.watcher?.status === "failed"
@@ -647,6 +670,7 @@ export function App() {
                       : button(actions[0]))}
                 </div>
               </div>
+              {activeError}
               {details.isError && (
                 <p role="alert">{errorText(details.error)}</p>
               )}
@@ -791,6 +815,27 @@ export function App() {
           )}
         </div>
       </main>
+      {mobile && (
+        <ModalOverlay
+          isOpen
+          onOpenChange={setMobile}
+          isDismissable
+          className="overlay navigation-overlay"
+        >
+          <Modal className="modal mobile-navigation">
+            <Dialog aria-label="Navigation">
+              <Button
+                className="btn"
+                autoFocus
+                onPress={() => setMobile(false)}
+              >
+                Close menu
+              </Button>
+              {navigation}
+            </Dialog>
+          </Modal>
+        </ModalOverlay>
+      )}
       {palette && (
         <ModalOverlay
           isOpen
