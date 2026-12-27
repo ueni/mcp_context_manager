@@ -19,6 +19,8 @@ __pycache__/
 *.spec
 .ruff_cache/
 dist/
+!src/contextd/web/dist/
 build/
 wheelhouse/
 target/
+node_modules/

@@ -24,6 +24,26 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
 
+      - name: Set up Node.js 22
+        if: hashFiles('src/contextd/web/package-lock.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check operator web app and its committed build
+        if: hashFiles('src/contextd/web/package-lock.json') != ''
+        working-directory: src/contextd/web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm test
+          npm run build
+          if [ -n "$(git status --porcelain -- dist)" ]; then
+            git status --short -- dist
+            echo "dist does not match the sources; run npm run build and commit the result." >&2
+            exit 1
+          fi
+
       - name: Cache build downloads
         uses: actions/cache@v4
         with:
