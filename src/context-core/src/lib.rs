@@ -4880,7 +4880,8 @@ impl ProjectEngine {
             let id = source["id"].as_str().unwrap_or_default();
             let source_id = match source["kind"].as_str() {
                 Some("markdown") => {
-                    wiki::markdown_source_id(origin, source["path"].as_str().unwrap_or_default())
+                    let path = validate_relative_path(source["path"].as_str().unwrap_or_default())?;
+                    wiki::markdown_source_id(origin, &path)
                 }
                 Some("git") => format!("git-{}", source["commit"].as_str().unwrap_or_default()),
                 _ => id.to_owned(),

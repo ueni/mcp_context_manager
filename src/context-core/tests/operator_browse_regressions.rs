@@ -46,15 +46,39 @@ fn source_resolution_reports_default_line_window() {
     assert_eq!(final_window["truncated"], false);
 }
 
-fn publish_policy(engine: &ProjectEngine, page_id: &str) {
+fn publish_policy(engine: &ProjectEngine, page_id: &str, path: &str) {
     let index = engine.index();
-    let (text, _) = index.file_content("policy.md", 4096).unwrap();
+    let (text, _) = index.file_content(path, 4096).unwrap();
     let request = serde_json::from_value(json!({"mode":"wiki_upsert","wiki":{
         "page_id":page_id,"title":"Policy","summary":"Policy revision",
         "claims":[{"text":"Policy revision","status":"verified","citations":[{"source_id":"policy"}]}],
-        "sources":[{"id":"policy","kind":"markdown","path":"policy.md","sha256":hash(&text),"fingerprint":index.snapshot_fingerprint("policy.md")}]
+        "sources":[{"id":"policy","kind":"markdown","path":path,"sha256":hash(&text),"fingerprint":index.snapshot_fingerprint(path)}]
     }})).unwrap();
     engine.context_memory(&request).unwrap();
+}
+
+#[test]
+fn markdown_citation_resolves_dot_relative_path() {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("policy.md"), "Policy token=secretone\n").unwrap();
+    let engine =
+        ProjectEngine::build_with_state(&root, fixture.path().join("state"), "alpha").unwrap();
+    let hub = Arc::new(WikiHub::new().unwrap());
+    engine.attach_wiki_hub(Arc::clone(&hub)).unwrap();
+    hub.refresh("alpha", 1).unwrap();
+    publish_policy(&engine, "policy", "./policy.md");
+
+    let request = serde_json::from_value(json!({"mode":"wiki_get","path":"policy"})).unwrap();
+    let page: Value = serde_json::from_slice(&engine.context_lookup(&request).unwrap()).unwrap();
+    let reference = &page["citation_references"][0]["reference"];
+    let request = serde_json::from_value(json!({"reference":reference})).unwrap();
+    let source: Value =
+        serde_json::from_slice(&engine.result_reference_resolve(&request).unwrap()).unwrap();
+    assert_eq!(source["status"], "resolved");
+    assert_eq!(source["source"]["path"], "policy.md");
+    assert_eq!(source["excerpt"], "Policy token=[REDACTED]");
 }
 
 #[tokio::test]
@@ -70,14 +94,14 @@ async fn markdown_citations_preserve_each_fingerprint_for_identical_redactions()
     engine.attach_wiki_hub(Arc::clone(&hub)).unwrap();
     hub.refresh("alpha", 1).unwrap();
     let first_fingerprint = engine.index().snapshot_fingerprint("policy.md").unwrap();
-    publish_policy(&engine, "first-policy");
+    publish_policy(&engine, "first-policy", "policy.md");
     let refresh_index = serde_json::from_value(json!({"mode":"index_refresh"})).unwrap();
     fs::write(&path, "Policy token=secrettwo\n").unwrap();
     engine.context_admin(&refresh_index).await.unwrap();
     hub.refresh("alpha", 1).unwrap();
     let second_fingerprint = engine.index().snapshot_fingerprint("policy.md").unwrap();
     assert_ne!(first_fingerprint, second_fingerprint);
-    publish_policy(&engine, "second-policy");
+    publish_policy(&engine, "second-policy", "policy.md");
 
     // Both citations remain resolvable even after the current source points
     // at a different archive revision.
