@@ -105,7 +105,7 @@ impl Component {
         }
         let mut files = self.files.clone();
         if matches!(self.kind, "rust" | "npm" | "font") {
-            files.extend(licence_files(&self.source)?);
+            files.extend(licence_files(&self.source, &self.licence)?);
         }
         // An attribution-only file is part of the notices, but does not supply
         // the licence terms needed to redistribute the package.
@@ -167,27 +167,29 @@ fn is_attribution_file(path: &Path) -> bool {
     name.starts_with("notice") || name.starts_with("copyright")
 }
 
-fn licence_files(source: &Path) -> Result<Vec<PathBuf>> {
+fn licence_files(source: &Path, expression: &str) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(source)
         .with_context(|| format!("read package sources {}", source.display()))?
     {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        // Licence documents may have a text extension, no extension, or a
-        // dotted licence identifier or component name (as in these sources).
+        // Match the complete approved identifier, including dots in Apache-2.0.
+        // A trailing script extension such as LICENSE.MIT.js must not match.
+        let named_licence = name.split_once(['.', '-', '_']).is_some_and(|(stem, id)| {
+            matches!(stem, "license" | "licence" | "copying")
+                && licence_tokens(expression).any(|token| id.eq_ignore_ascii_case(token))
+        });
         let document = Path::new(&name).extension().is_none_or(|extension| {
             matches!(
                 extension.to_str(),
                 Some("txt" | "text" | "md" | "markdown" | "rst")
             )
-        }) || matches!(
-            name.as_str(),
-            "license-apache-2.0"
-                | "license-apache-2.0_with_llvm-exception"
-                | "license.bsd-3-clause"
-                | "license.httprouter"
-        );
+        }) || named_licence
+            || matches!(
+                name.as_str(),
+                "license-apache-2.0_with_llvm-exception" | "license.httprouter"
+            );
         // Crates such as fastdivide name the full texts MIT-LICENSE.txt and
         // ZLIB-LICENSE.txt alongside a short LICENSE.txt summary.
         if entry.path().is_file()

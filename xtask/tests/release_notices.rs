@@ -363,8 +363,42 @@ fn notices_preserve_real_licence_terms_and_copyright_holders() {
 }
 
 #[test]
+fn dotted_licence_files_preserve_package_terms_and_attribution() {
+    for licence in ["ISC", "MIT", "Apache-2.0", "0BSD"] {
+        let fixture = Fixture::new();
+        fixture.populate(licence, None);
+        fixture.write("LICENSES/MIT.txt", "Generic MIT template\n");
+        let holder = "Copyright 2026 Example";
+        let source = format!("{holder}\nPackage-specific {licence} terms\n");
+        fixture.write(
+            &format!("src/contextd/web/node_modules/react/LICENSE.{licence}"),
+            &source,
+        );
+        success(fixture.run(&["license-check"]));
+        success(fixture.run(&["notices", "notices.txt"]));
+        let report = fixture.json("notices.json");
+        let entry = component(&report, "react");
+        assert_eq!(entry["copyright"], holder, "{licence}");
+        let references = entry["texts"].as_array().unwrap();
+        assert_eq!(references.len(), 1);
+        let index = references[0].as_u64().unwrap() as usize;
+        assert_eq!(report["texts"][index], source);
+        assert!(
+            fs::read_to_string(fixture.0.join("notices.txt"))
+                .unwrap()
+                .contains(&source)
+        );
+    }
+}
+
+#[test]
 fn licence_named_source_files_are_not_licence_documents() {
-    for filename in ["check-license.js", "license-check.js", "copyright.py"] {
+    for filename in [
+        "check-license.js",
+        "license-check.js",
+        "LICENSE.ISC.js",
+        "copyright.py",
+    ] {
         let fixture = Fixture::new();
         fixture.populate("ISC", None);
         let source = "// Executable package script\n";
