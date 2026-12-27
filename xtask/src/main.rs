@@ -1,8 +1,8 @@
-use std::{env, fs, path::Path, process::Command};
+use std::{env, fs, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+mod licences;
+use licences::{generate_notices, generate_sbom, license_check};
 
 const WORKSPACE_PACKAGES: &[&str] = &[
     "context-core",
@@ -18,6 +18,7 @@ fn main() -> Result<()> {
     match arguments.next().as_deref() {
         Some("release-version") => release_version(arguments.collect()),
         Some("sbom") => generate_sbom(arguments.next().as_deref()),
+        Some("notices") => generate_notices(arguments.next().as_deref()),
         Some("license-check") => license_check(),
         Some(command) => bail!("unknown xtask command: {command}"),
         None => {
@@ -131,129 +132,5 @@ fn update_workspace_lock_versions(path: &Path, version: &str) -> Result<()> {
         "workspace lock package set is incomplete"
     );
     fs::write(path, output)?;
-    Ok(())
-}
-
-fn cargo_metadata() -> Result<Value> {
-    let output = Command::new("cargo")
-        .args([
-            "metadata",
-            "--locked",
-            "--format-version",
-            "1",
-            "--filter-platform",
-            "x86_64-unknown-linux-gnu",
-        ])
-        .output()
-        .context("run cargo metadata")?;
-    ensure!(output.status.success(), "cargo metadata failed");
-    serde_json::from_slice(&output.stdout).map_err(Into::into)
-}
-
-fn generate_sbom(output: Option<&str>) -> Result<()> {
-    let output = output.unwrap_or("dist/mcp-context-manager.cdx.json");
-    let metadata = cargo_metadata()?;
-    let mut components = metadata["packages"]
-        .as_array()
-        .context("cargo metadata packages")?
-        .iter()
-        .map(|package| {
-            let name = package["name"].as_str().unwrap_or_default();
-            let version = package["version"].as_str().unwrap_or_default();
-            json!({
-                "type": "library",
-                "bom-ref": package["id"],
-                "name": name,
-                "version": version,
-                "purl": format!("pkg:cargo/{name}@{version}"),
-                "licenses": [{"expression": package["license"].as_str().unwrap_or("NOASSERTION")}],
-            })
-        })
-        .collect::<Vec<_>>();
-    components.sort_by(|left, right| {
-        left["name"]
-            .as_str()
-            .cmp(&right["name"].as_str())
-            .then_with(|| left["version"].as_str().cmp(&right["version"].as_str()))
-    });
-    let dependencies = metadata
-        .pointer("/resolve/nodes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|node| {
-            json!({
-                "ref": node["id"],
-                "dependsOn": node["dependencies"],
-            })
-        })
-        .collect::<Vec<_>>();
-    let component_bytes = serde_json::to_vec(&components)?;
-    let serial = Sha256::digest(&component_bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let sbom = json!({
-        "$schema": "https://cyclonedx.org/schema/bom-1.6.schema.json",
-        "bomFormat": "CycloneDX",
-        "specVersion": "1.6",
-        "version": 1,
-        "serialNumber": format!("urn:sha256:{serial}"),
-        "metadata": {"component": {"type": "application", "name": "mcp-context-manager", "version": env!("CARGO_PKG_VERSION")}},
-        "components": components,
-        "dependencies": dependencies,
-    });
-    let path = Path::new(output);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_vec_pretty(&sbom)?)?;
-    println!("wrote {}", path.display());
-    Ok(())
-}
-
-fn license_check() -> Result<()> {
-    let metadata = cargo_metadata()?;
-    let allowed = [
-        "Apache-2.0",
-        "MIT",
-        "MPL-2.0",
-        "BSL-1.0",
-        "BSD-3-Clause",
-        "CC0-1.0",
-        "ISC",
-        "Unicode-3.0",
-        "Unlicense",
-        "Zlib",
-        "zlib-acknowledgement",
-        "LLVM-exception",
-    ];
-    let mut denied = Vec::new();
-    for package in metadata["packages"]
-        .as_array()
-        .context("metadata packages")?
-    {
-        let license = package["license"].as_str().unwrap_or_default();
-        let normalized = license.replace('/', " OR ");
-        let tokens = normalized
-            .split(|character: char| character.is_whitespace() || matches!(character, '(' | ')'))
-            .filter(|token| !token.is_empty())
-            .filter(|token| !matches!(*token, "AND" | "OR" | "WITH"))
-            .collect::<Vec<_>>();
-        if tokens.is_empty() || tokens.iter().any(|token| !allowed.contains(token)) {
-            denied.push(format!(
-                "{} {}: {}",
-                package["name"].as_str().unwrap_or_default(),
-                package["version"].as_str().unwrap_or_default(),
-                license
-            ));
-        }
-    }
-    ensure!(
-        denied.is_empty(),
-        "unapproved dependency licenses:\n{}",
-        denied.join("\n")
-    );
-    println!("all dependency license expressions are approved");
     Ok(())
 }

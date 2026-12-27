@@ -374,6 +374,9 @@ impl ContextServer {
     }
 }
 
+const LICENCE_NOTICES: &str = include_str!(concat!(env!("OUT_DIR"), "/THIRD-PARTY.txt"));
+const LICENCE_NOTICES_JSON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/THIRD-PARTY.json"));
+
 pub async fn run_from_env() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut transport = env::var("MCP_TRANSPORT").unwrap_or_else(|_| "stdio".to_owned());
@@ -382,6 +385,14 @@ pub async fn run_from_env() -> Result<()> {
         match argument.as_str() {
             "--version" | "-V" => {
                 println!("{SERVER_NAME} {SERVER_VERSION}");
+                return Ok(());
+            }
+            "--licenses" => {
+                if LICENCE_NOTICES.is_empty() {
+                    println!("Licence notices are only part of release builds.");
+                } else {
+                    print!("{LICENCE_NOTICES}");
+                }
                 return Ok(());
             }
             "--transport" => {

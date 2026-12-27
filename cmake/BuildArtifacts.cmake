@@ -43,6 +43,7 @@ endfunction()
 
 function(mcp_add_standalone_binary runtime image output_name)
     mcp_collect_rust_sources(_rust_sources)
+    file(GLOB _web_assets CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/contextd/web/dist/*")
     set(_output "${MCP_DIST_DIR}/${output_name}")
     add_custom_command(
         OUTPUT "${_output}"
@@ -57,7 +58,9 @@ function(mcp_add_standalone_binary runtime image output_name)
             "-DMCP_CONTAINER_IMAGE=${image}"
             "-DMCP_OUTPUT_NAME=${output_name}"
             -P "${CMAKE_SOURCE_DIR}/cmake/BuildStandalone.cmake"
-        DEPENDS ${_rust_sources}
+        DEPENDS ${_rust_sources} ${_web_assets}
+            "${CMAKE_SOURCE_DIR}/dist/THIRD-PARTY.txt"
+            "${CMAKE_SOURCE_DIR}/dist/THIRD-PARTY.json"
             "${CMAKE_SOURCE_DIR}/cmake/BuildStandalone.cmake"
             "${CMAKE_SOURCE_DIR}/cmake/DownloadCache.cmake"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -65,6 +68,7 @@ function(mcp_add_standalone_binary runtime image output_name)
         VERBATIM
     )
     add_custom_target("${runtime}-standalone" DEPENDS "${_output}")
+    add_dependencies("${runtime}-standalone" release-notices)
     set("MCP_${runtime}_OUTPUT" "${_output}" PARENT_SCOPE)
 endfunction()
 
@@ -72,6 +76,25 @@ function(mcp_add_build_artifact_targets)
     mcp_prepare_download_cache()
     mcp_docker_command(_docker_command)
     mcp_docker_shell(_docker_shell)
+
+    mcp_collect_rust_sources(_notice_sources)
+    file(GLOB _licence_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/LICENSES/*")
+    add_custom_command(
+        OUTPUT "${CMAKE_SOURCE_DIR}/dist/THIRD-PARTY.txt" "${CMAKE_SOURCE_DIR}/dist/THIRD-PARTY.json"
+        COMMAND npm ci --no-audit --no-fund --prefix "${CMAKE_SOURCE_DIR}/src/contextd/web"
+        COMMAND cargo xtask notices "${CMAKE_SOURCE_DIR}/dist/THIRD-PARTY.txt"
+        DEPENDS ${_notice_sources} ${_licence_sources}
+            "${CMAKE_SOURCE_DIR}/LICENSE"
+            "${CMAKE_SOURCE_DIR}/src/contextd/web/package-lock.json"
+            "${CMAKE_SOURCE_DIR}/src/contextd/web/dist/bundled-packages.json"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        COMMENT "Generating release licence notices"
+        VERBATIM
+    )
+
+    add_custom_target(release-notices DEPENDS
+        "${CMAKE_SOURCE_DIR}/dist/THIRD-PARTY.txt" "${CMAKE_SOURCE_DIR}/dist/THIRD-PARTY.json"
+    )
 
     mcp_add_standalone_binary(
         glibc
@@ -125,7 +148,7 @@ function(mcp_add_build_artifact_targets)
         COMMAND cargo xtask license-check
         COMMAND cargo xtask sbom "${MCP_DIST_DIR}/mcp-context-manager.cdx.json"
         COMMAND bash -ec
-            "cd '${MCP_DIST_DIR}' && sha256sum mcp-context-manager-linux-x86_64-glibc mcp-context-manager-linux-x86_64-musl mcp-context-manager.cdx.json '${_image_archive_name}' > SHA256SUMS"
+            "cd '${MCP_DIST_DIR}' && sha256sum mcp-context-manager-linux-x86_64-glibc mcp-context-manager-linux-x86_64-musl mcp-context-manager.cdx.json THIRD-PARTY.txt THIRD-PARTY.json '${_image_archive_name}' > SHA256SUMS"
         DEPENDS standalone-executable docker-image-archive
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         COMMENT "Creating local release checksums"

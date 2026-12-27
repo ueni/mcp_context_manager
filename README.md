@@ -492,10 +492,12 @@ npm test
 npm run build
 ```
 
-Commit the regenerated `dist/` with the sources. The build includes runtime
-third-party licence texts and local IBM Plex fonts. The lockfile fixes the npm
-supply chain. The network setup option requires the same public HTTPS origin and
-HTTPS authorization server metadata as the server. Direct HTTP is unencrypted.
+Commit the regenerated `dist/` with the sources. The build records the npm
+packages that contribute code and the embedded IBM Plex fonts in
+`dist/bundled-packages.json`. The lockfile fixes the npm supply chain. Release
+builds provide full third-party notices on the operator Licences page. The network
+setup option requires the same public HTTPS origin and HTTPS authorization server
+metadata as the server. Direct HTTP is unencrypted.
 
 For a remote installation bound to loopback, forward the server port through SSH:
 
@@ -719,6 +721,7 @@ cargo run -p context-testkit --bin benchmark-context-pack-load --quiet
 cargo xtask license-check
 cargo audit --deny warnings
 cargo xtask sbom dist/mcp-context-manager.cdx.json
+cargo xtask notices dist/THIRD-PARTY.txt
 ```
 
 Build and smoke both standalone targets and the image:
@@ -745,8 +748,35 @@ cargo xtask release-version 2.0.0
 ```
 
 The release workflow builds locked glibc and musl executables, validates target
-and linkage, emits the Docker archive and SBOM, runs advisory and license checks,
+and linkage, emits the Docker archive and SBOM, runs advisory and licence checks,
 creates checksums, signs them, and publishes the versioned artifacts.
+
+Generate the release licence artifacts from the same checkout as the binaries:
+
+```bash
+(cd src/contextd/web && npm ci --no-audit --no-fund)
+cargo xtask license-check
+cargo xtask sbom dist/mcp-context-manager.cdx.json
+cargo xtask notices dist/THIRD-PARTY.txt
+```
+
+Attach `dist/mcp-context-manager.cdx.json`, `dist/THIRD-PARTY.txt` and
+`dist/THIRD-PARTY.json` to the release. The CycloneDX 1.6 SBOM includes Rust
+packages, npm lockfile packages, embedded fonts, vendored code, the Rust standard
+library and musl. Build-only, test-only and unused packages have `scope: excluded`.
+The UUID serial number is deterministic for the same inventory. The notices
+contain the licence expressions, available copyright information and deduplicated
+full licence texts for every shipped component. The licence check validates the
+shipped expressions and the availability of their texts. Packages without a
+source licence file use a standard text from `LICENSES/`. The Alpine base image
+packages are outside the scope of these artifacts.
+
+CMake generates and embeds both notices automatically. Run
+`mcp-context-manager --licenses` to print the text, or open Licences in the
+operator app to search components and read their notices. The Docker image also
+ships `/app/THIRD-PARTY.txt`. A plain Cargo build has no embedded notices and
+reports that they are only part of release builds. The generated notice files
+are release artifacts and are not committed.
 
 ## Cutover evidence
 

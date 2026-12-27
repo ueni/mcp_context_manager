@@ -689,3 +689,48 @@ body {
   border-radius: 0;
   background: var(--sunk);
 }
+
+.licence-notices {
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+}
+.licence-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 16px;
+}
+.licence-list {
+  display: grid;
+  gap: 4px;
+  max-height: 65vh;
+  overflow: auto;
+}
+.licence-list button {
+  width: 100%;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.licence-list button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.licence-text {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 8px;
+}
+.licence-text pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 860px) {
+  .licence-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .licence-list {
+    max-height: 30vh;
+  }
+}

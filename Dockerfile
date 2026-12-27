@@ -9,6 +9,8 @@ RUN chmod 0755 /mcp-context-manager \
     && file /mcp-context-manager | grep -Eq 'ELF 64-bit.*static' \
     && ! readelf -l /mcp-context-manager | grep -q 'INTERP' \
     && /mcp-context-manager --version | grep -q '^mcp-context-manager '
+RUN /mcp-context-manager --licenses > /THIRD-PARTY.txt \
+    && grep -q '^Third-party licence notices$' /THIRD-PARTY.txt
 
 FROM alpine:3.21
 
@@ -30,6 +32,7 @@ RUN apk add --no-cache ca-certificates curl git zlib \
     && chown -R mcp:mcp /workspace-roots /state
 
 COPY --from=verify /mcp-context-manager /usr/local/bin/mcp-context-manager
+COPY --from=verify /THIRD-PARTY.txt /app/THIRD-PARTY.txt
 RUN chmod +x /usr/local/bin/mcp-context-manager \
     && chown mcp:mcp /usr/local/bin/mcp-context-manager
 

@@ -595,8 +595,9 @@ The React/TypeScript operator shell uses hash navigation, React Aria dialogs and
 list selection, and TanStack Query snapshots keyed by project. It uses cached
 project discovery between explicit scans and at most one full overview scan per
 minute. Project index and cache calls complete before measurement reporting.
-The Vite build commits stable assets and runtime licence texts in
-`src/contextd/web/dist/`, with local IBM Plex fonts and no source maps. Rebuild
+The Vite build commits stable assets and a lockfile-bound inventory of bundled
+npm packages and fonts in `src/contextd/web/dist/`, with local IBM Plex fonts and
+no source maps. Rebuild
 with `npm ci --no-audit --no-fund`, `npm run lint`, `npm test`, and `npm run build`
 from `src/contextd/web/`. The npm lockfile pins the dependency tree.
 
@@ -702,6 +703,41 @@ source repositories. No
 Python interpreter or production Python dependency is present.
 
 `cargo xtask release-version` updates the workspace, lockfile, and standalone
-monitor contract. `cargo xtask license-check` enforces the dependency license
-allowlist. `cargo xtask sbom` generates deterministic CycloneDX JSON. CI adds a
+monitor contract. `cargo xtask license-check` validates the allowlist and licence
+text availability for shipped components. `cargo xtask sbom` generates
+CycloneDX 1.6 JSON with a deterministic hash-derived UUID. Cargo's lockfile and
+normal dependency trees for both release targets distinguish runtime Rust packages
+from build, test and other target packages. The Vite build records modules with
+rendered code, Vite's injected runtime helpers, Tailwind's emitted styles and the
+font package sources, including its lockfile hash. Unshipped packages remain in
+the SBOM with `scope: excluded`.
+Vendored LMDB, Unicode tables, zstd, spin and stemming algorithms have their own
+entries, as do the Rust standard library and musl 1.2.5 (the pinned Rust target's
+static libc). Vendored code without an independent version uses its containing
+package version. Tracing-core's vendored spin 0.5.2 is compiled only when its `std`
+feature is disabled. Both release dependency trees enable `std`, so spin has
+`scope: excluded` and its full MIT text is retained in the SBOM.
+The musl copyright file in `LICENSES/` is from the upstream
+[1.2.5 COPYRIGHT](https://github.com/ifduyue/musl/blob/v1.2.5/COPYRIGHT).
+Alpine base image packages are outside the SBOM scope.
+
+Run the following from the repository root to create the release artifacts:
+
+```bash
+(cd src/contextd/web && npm ci --no-audit --no-fund)
+cargo xtask license-check
+cargo xtask sbom dist/mcp-context-manager.cdx.json
+cargo xtask notices dist/THIRD-PARTY.txt
+```
+
+Notices are emitted as text and JSON, with a component index and shared full-text
+table. The generator preserves source notices and copyright attribution, including
+known source-header notices. Attribution files without licence terms require a
+source licence file or a standard text from `LICENSES/`. The generator fails with
+the package name when no approved expression or licence text is available. The CMake release targets generate
+the files before building the binary. Cargo's build script copies them into its
+output directory when `MCP_NOTICES_FILE` points to the generated text file; the
+binary embeds both files. `--licenses` prints the text and the operator Licences
+page loads the JSON from the static asset route. The Docker image includes the
+text at `/app/THIRD-PARTY.txt`. A normal Cargo build omits these files. CI adds a
 RustSec advisory scan, checksums, and Sigstore signing.
