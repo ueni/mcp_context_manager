@@ -436,6 +436,18 @@ impl WikiHub {
         limit: usize,
         for_pack: bool,
     ) -> Result<Vec<Value>> {
+        self.search_for_checkout_bounded(query, owner, requesting_project, limit, for_pack)
+            .map(|(rows, _)| rows)
+    }
+
+    pub fn search_for_checkout_bounded(
+        &self,
+        query: &str,
+        owner: Option<&str>,
+        requesting_project: Option<&str>,
+        limit: usize,
+        for_pack: bool,
+    ) -> Result<(Vec<Value>, bool)> {
         if limit == 0 || limit > 100 {
             bail!("wiki search limit must be in 1..=100");
         }
@@ -463,7 +475,12 @@ impl WikiHub {
             .transpose()?;
         let mut result = Vec::new();
         let mut wire_bytes = 0usize;
-        for hit in snapshot.index.search(query, owner, (limit * 8).min(256))? {
+        let candidate_limit = (limit * 8).min(256);
+        let hits = snapshot
+            .index
+            .search(query, owner, candidate_limit + usize::from(!for_pack))?;
+        let mut truncated = hits.len() > candidate_limit;
+        for hit in hits.into_iter().take(candidate_limit) {
             let Some(project) = projects.get(&hit.project_id) else {
                 continue;
             };
@@ -527,16 +544,22 @@ impl WikiHub {
                 "source_count":page["sources"].as_array().map_or(0,Vec::len), "sources":compact_sources(page), "reference":reference,
                 "prompt_injection_signals":page["prompt_injection_signals"],
             }));
+            if result.len() > limit {
+                result.pop();
+                truncated = true;
+                break;
+            }
             wire_bytes += serde_json::to_vec(result.last().expect("added row"))?.len();
             if wire_bytes > 32_000 {
                 result.pop();
+                truncated = true;
                 break;
             }
-            if result.len() == limit {
+            if for_pack && result.len() == limit {
                 break;
             }
         }
-        Ok(result)
+        Ok((result, truncated))
     }
 
     pub fn status(&self) -> Result<Value> {
@@ -797,11 +820,7 @@ fn refresh_project_sources(project: &Project, history_limit: usize) -> Result<()
         put_source(&project.store, &source)?;
     }
     for (path, text) in index.markdown_documents() {
-        let id = format!(
-            "md-{}-{}",
-            &sha256_text(&project.owner)[..12],
-            &sha256_text(&format!("{}:{path}", project.owner))[..24]
-        );
+        let id = markdown_source_id(&project.owner, path);
         seen.insert(id.clone());
         let (text, _, _) = sanitize_text(text);
         let source = json!({"source_id":id,"kind":"markdown","title":path,"text":text,
@@ -938,23 +957,78 @@ fn run_git(
     )
 }
 
+pub(crate) fn markdown_source_id(owner: &str, path: &str) -> String {
+    format!(
+        "md-{}-{}",
+        &sha256_text(owner)[..12],
+        &sha256_text(&format!("{owner}:{path}"))[..24]
+    )
+}
+
+fn markdown_fingerprint_key(source_id: &str, fingerprint: &str) -> String {
+    format!(
+        "wiki:source_fingerprint:{source_id}:{}",
+        sha256_text(fingerprint)
+    )
+}
+
+/// The immutable archive is keyed by redacted content, so different original
+/// fingerprints may legitimately identify the same archive revision.
+pub(crate) fn markdown_archive_hash(
+    store: &StateStore,
+    source_id: &str,
+    fingerprint: &str,
+    original_hash: &str,
+) -> Result<Option<String>> {
+    if let Some(mapping) = store.get_json(&markdown_fingerprint_key(source_id, fingerprint))?
+        && let Some(hash) = mapping["sha256"].as_str()
+    {
+        return Ok(Some(hash.to_owned()));
+    }
+    // Archives written before the fingerprint mapping retain the first
+    // observed fingerprint in their immutable source revision.
+    if store
+        .get_json(&format!("wiki:source_revision:{source_id}:{original_hash}"))?
+        .is_some()
+    {
+        return Ok(Some(original_hash.to_owned()));
+    }
+    Ok(store
+        .iter_json(&format!("wiki:source_revision:{source_id}:"))?
+        .into_iter()
+        .find(|(_, archived)| archived["fingerprint"] == fingerprint)
+        .and_then(|(_, archived)| archived["sha256"].as_str().map(str::to_owned)))
+}
+
 fn put_source(store: &StateStore, source: &Value) -> Result<()> {
     let mut pointer = json!({"source_id":source["source_id"],"sha256":source["sha256"],"freshness":source["freshness"]});
     if let Some(digest) = source.get("corpus_digest") {
         pointer["corpus_digest"] = digest.clone();
     }
-    let current_key = format!(
-        "wiki:source_current:{}",
-        source["source_id"].as_str().unwrap_or_default()
-    );
-    if store.get_json(&current_key)?.as_ref() == Some(&pointer) {
+    let source_id = source["source_id"].as_str().unwrap_or_default();
+    let current_key = format!("wiki:source_current:{source_id}");
+    let mut rows = Vec::new();
+    if source["kind"] == "markdown"
+        && let Some(fingerprint) = source["fingerprint"].as_str()
+    {
+        let key = markdown_fingerprint_key(source_id, fingerprint);
+        let mapping = json!({"sha256":source["sha256"]});
+        if store.get_json(&key)?.as_ref() != Some(&mapping) {
+            rows.push((key, mapping));
+        }
+    }
+    if store.get_json(&current_key)?.as_ref() != Some(&pointer) {
+        let revision_key = source_revision_key(&pointer);
+        let immutable = store
+            .get_json(&revision_key)?
+            .unwrap_or_else(|| source.clone());
+        rows.push((revision_key, immutable));
+        rows.push((current_key, pointer));
+    }
+    if rows.is_empty() {
         return Ok(());
     }
-    let revision_key = source_revision_key(&pointer);
-    let immutable = store
-        .get_json(&revision_key)?
-        .unwrap_or_else(|| source.clone());
-    store.put_json_batch(&[(revision_key, immutable), (current_key, pointer)])
+    store.put_json_batch(&rows)
 }
 
 fn source_documents(owner: &str, repository_id: &str, source: &Value) -> Vec<Value> {
@@ -1043,49 +1117,56 @@ pub(crate) fn resolve_source(store: &StateStore, reference: &Value) -> Result<Va
     if sha256_text(text) != hash {
         bail!("source integrity check failed");
     }
-    let excerpt = if reference.get("start_byte").is_some() || reference.get("end_byte").is_some() {
-        let start = usize::try_from(
-            reference["start_byte"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("source start_byte must be an unsigned offset"))?,
-        )?;
-        let end = usize::try_from(
-            reference["end_byte"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("source end_byte must be an unsigned offset"))?,
-        )?;
-        if end < start || end - start > 8000 {
-            bail!("source byte range must contain at most 8000 bytes");
-        }
-        text.get(start..end)
-            .ok_or_else(|| anyhow!("source byte range is outside UTF-8 boundaries"))?
-            .to_owned()
-    } else {
-        let start = usize::try_from(reference["start_line"].as_u64().unwrap_or(1).max(1))?;
-        let end = usize::try_from(
-            reference["end_line"]
-                .as_u64()
-                .unwrap_or(start.saturating_add(79) as u64),
-        )?;
-        if end < start || end - start > 200 || start > text.lines().count() {
-            bail!("source range is unavailable or exceeds 201 lines");
-        }
-        let mut excerpt = text
-            .lines()
-            .skip(start - 1)
-            .take(end - start + 1)
-            .collect::<Vec<_>>()
-            .join("\n");
-        truncate_string(&mut excerpt, 8000);
-        excerpt
-    };
+    let (excerpt, truncated) =
+        if reference.get("start_byte").is_some() || reference.get("end_byte").is_some() {
+            let start = usize::try_from(
+                reference["start_byte"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("source start_byte must be an unsigned offset"))?,
+            )?;
+            let end = usize::try_from(
+                reference["end_byte"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("source end_byte must be an unsigned offset"))?,
+            )?;
+            if end < start || end - start > 8000 {
+                bail!("source byte range must contain at most 8000 bytes");
+            }
+            (
+                text.get(start..end)
+                    .ok_or_else(|| anyhow!("source byte range is outside UTF-8 boundaries"))?
+                    .to_owned(),
+                false,
+            )
+        } else {
+            let start = usize::try_from(reference["start_line"].as_u64().unwrap_or(1).max(1))?;
+            let end = usize::try_from(
+                reference["end_line"]
+                    .as_u64()
+                    .unwrap_or(start.saturating_add(79) as u64),
+            )?;
+            let line_count = text.lines().count();
+            if end < start || end - start > 200 || start > line_count {
+                bail!("source range is unavailable or exceeds 201 lines");
+            }
+            let mut excerpt = text
+                .lines()
+                .skip(start - 1)
+                .take(end - start + 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let truncated = excerpt.len() > 8000
+                || (reference["end_line"].as_u64().is_none() && end < line_count);
+            truncate_string(&mut excerpt, 8000);
+            (excerpt, truncated)
+        };
     source
         .as_object_mut()
         .ok_or_else(|| anyhow!("invalid stored source record"))?
         .remove("text");
     let signals = sanitize_text(&format!("{source}\n{excerpt}")).2;
     Ok(
-        json!({"schema":"agent_wiki.source.v1","status":"resolved","source":source,"excerpt":excerpt,"reference":reference,"prompt_injection_signals":signals}),
+        json!({"schema":"agent_wiki.source.v1","status":"resolved","source":source,"excerpt":excerpt,"truncated":truncated,"reference":reference,"prompt_injection_signals":signals}),
     )
 }
 
@@ -1389,6 +1470,36 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn source_resolution_reports_excerpt_truncation() {
+        let fixture = tempdir().unwrap();
+        let store = StateStore::open(fixture.path()).unwrap();
+        let text = format!("{}\nshort", "a".repeat(9000));
+        let hash = sha256_text(&text);
+        let source = json!({"source_id":"long-line","sha256":hash,"text":text});
+        put_source(&store, &source).unwrap();
+        let long = resolve_source(
+            &store,
+            &json!({"source_id":"long-line","sha256":hash,"start_line":1,"end_line":1}),
+        )
+        .unwrap();
+        assert_eq!(long["excerpt"].as_str().unwrap().len(), 8000);
+        assert_eq!(long["truncated"], true);
+        let short = resolve_source(
+            &store,
+            &json!({"source_id":"long-line","sha256":hash,"start_line":2,"end_line":2}),
+        )
+        .unwrap();
+        assert_eq!(short["excerpt"], "short");
+        assert_eq!(short["truncated"], false);
+        let byte_range = resolve_source(
+            &store,
+            &json!({"source_id":"long-line","sha256":hash,"start_byte":0,"end_byte":8000}),
+        )
+        .unwrap();
+        assert_eq!(byte_range["truncated"], false);
+    }
+
+    #[test]
     fn governed_datasheets_are_reused_without_acquisition_and_old_citations_survive_changes() {
         let fixture = tempdir().unwrap();
         let root = fixture.path().join("repo");
@@ -1526,6 +1637,11 @@ mod tests {
         let peer_hit = hub
             .search_for_checkout("quasarwiki", None, Some("peer"), 10, false)
             .unwrap();
+        let (bounded, truncated) = hub
+            .search_for_checkout_bounded("quasarwiki", None, Some("peer"), 1, false)
+            .unwrap();
+        assert_eq!(bounded.len(), 1);
+        assert!(truncated);
         assert!(peer_hit.iter().any(|hit| hit["project_id"] == "peer"));
         source
             .freshness
@@ -1864,6 +1980,21 @@ mod tests {
 
         let first = publish(&main, None, "quasarwiki main-only timeout is 400ms");
         let first_revision = first["revision"].as_str().unwrap().to_owned();
+        let request =
+            serde_json::from_value(json!({"mode":"wiki_get", "path":"quasarwiki"})).unwrap();
+        let page: Value =
+            serde_json::from_slice(&feature.context_lookup(&request).unwrap()).unwrap();
+        let reference = &page["citation_references"][0]["reference"];
+        assert_eq!(reference["project_id"], "main-checkout");
+        assert_eq!(
+            reference["source_id"],
+            markdown_source_id("main-checkout", "policy.md")
+        );
+        let request = serde_json::from_value(json!({"reference":reference})).unwrap();
+        let resolved: Value =
+            serde_json::from_slice(&feature.result_reference_resolve(&request).unwrap()).unwrap();
+        assert_eq!(resolved["status"], "resolved");
+        assert_eq!(resolved["excerpt"], "Quasar policy applies on main.");
         let on_feature = hub
             .search_for_checkout("quasarwiki", None, Some("feature-checkout"), 10, false)
             .unwrap();

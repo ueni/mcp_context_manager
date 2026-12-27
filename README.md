@@ -463,6 +463,15 @@ port. For HTTP port 80, browser-origin allowlists use the normalized origins
 `http://localhost` and `http://127.0.0.1` without a port suffix; the enabled
 web app also accepts these origins when the server uses its default allowlist.
 
+The Browse section offers project-scoped stored
+and in-memory cache entries, wiki search in this project or across admitted
+projects, and MCP tool parameters and resources. Entries and source excerpts
+open on demand as bounded plain text. Cache browsing redacts values and leaves
+cache hit counters, expiry and eviction order untouched. File cache entries
+expose only repository-relative paths and sizes. `state_browser` defaults to
+`state_source="stored"`; select `state_source="memory"` to inspect live caches.
+List responses flag omitted entries with `truncated`.
+
 For a remote installation bound to loopback, forward the server port through SSH:
 
 ```bash

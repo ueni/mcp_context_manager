@@ -369,8 +369,18 @@ pub struct ContextAdminRequest {
     pub state_prefix: String,
     #[serde(default)]
     pub state_key: String,
+    #[serde(default)]
+    pub state_source: StateSource,
     pub project_id: Option<String>,
     pub root_uri: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateSource {
+    #[default]
+    Stored,
+    Memory,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -958,8 +968,20 @@ struct GitDiffCacheKey {
 
 #[derive(Default)]
 struct GitDiffCache {
-    entries: BTreeMap<GitDiffCacheKey, Vec<u8>>,
+    entries: BTreeMap<GitDiffCacheKey, GitDiffEntry>,
     bytes: usize,
+}
+
+#[derive(Clone)]
+struct GitDiffEntry {
+    bytes: Vec<u8>,
+    created_at_ms: u64,
+}
+
+impl GitDiffEntry {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -975,6 +997,8 @@ struct PersistedLookupCacheEntry {
 struct PersistedGitDiffEntry {
     key: GitDiffCacheKey,
     diff: String,
+    #[serde(default)]
+    created_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -3885,7 +3909,7 @@ impl ProjectEngine {
             };
             let diff = if let Some(diff) = cached {
                 shared.metrics.git_diff_hits.fetch_add(1, Ordering::Relaxed);
-                diff
+                diff.bytes
             } else {
                 shared
                     .metrics
@@ -3959,7 +3983,13 @@ impl ProjectEngine {
                         }
                     }
                     cache.bytes = cache.bytes.saturating_add(diff.len());
-                    cache.entries.insert(key, diff.clone());
+                    cache.entries.insert(
+                        key,
+                        GitDiffEntry {
+                            bytes: diff.clone(),
+                            created_at_ms: now_millis(),
+                        },
+                    );
                     shared.cache_checkpoint_dirty.store(true, Ordering::Release);
                     while cache.entries.len() > GIT_DIFF_CACHE_MAX_ENTRIES
                         || cache.bytes > GIT_DIFF_CACHE_MAX_BYTES
@@ -4832,6 +4862,51 @@ impl ProjectEngine {
         } else {
             "stale_or_unverified"
         };
+        let mut history = self.wiki_store.iter_json(&format!("wiki:revision:{page_id}:"))?
+            .into_iter().map(|(key, revision)| json!({"revision":key.rsplit(':').next(),"updated_at":revision["updated_at"]})).collect::<Vec<_>>();
+        history.sort_by(|left, right| {
+            right["updated_at"]
+                .as_str()
+                .cmp(&left["updated_at"].as_str())
+        });
+        let history_truncated = history.len() > 100;
+        history.truncate(100);
+        let origin = page["project_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.project_id);
+        let mut citation_references = Vec::new();
+        for source in page["sources"].as_array().into_iter().flatten() {
+            let id = source["id"].as_str().unwrap_or_default();
+            let source_id = match source["kind"].as_str() {
+                Some("markdown") => {
+                    let path = validate_relative_path(source["path"].as_str().unwrap_or_default())?;
+                    wiki::markdown_source_id(origin, &path)
+                }
+                Some("git") => format!("git-{}", source["commit"].as_str().unwrap_or_default()),
+                _ => id.to_owned(),
+            };
+            let mut hash = source["sha256"].clone();
+            // Markdown is validated against the original fingerprint, while the
+            // immutable wiki source revision is hashed after redaction.
+            if source["kind"] == "markdown"
+                && let Some(fingerprint) = source["fingerprint"].as_str()
+                && let Some(archive_hash) = wiki::markdown_archive_hash(
+                    &self.wiki_store,
+                    &source_id,
+                    fingerprint,
+                    hash.as_str().unwrap_or_default(),
+                )?
+            {
+                hash = json!(archive_hash);
+            }
+            let owner = if source["kind"] == "markdown" {
+                origin
+            } else {
+                &self.project_id
+            };
+            citation_references.push(json!({"id":id,"reference":{"kind":"wiki_source","project_id":owner,"repository_id":self.repository_id,"source_id":source_id,"sha256":hash}}));
+        }
         Ok(json!({
             "schema":"agent_wiki.get.v1",
             "status":"resolved",
@@ -4840,6 +4915,8 @@ impl ProjectEngine {
             "project_id":self.project_id,
             "repository_id":self.repository_id,
             "page":page,
+            "history":history, "history_truncated":history_truncated, "citation_references":citation_references,
+            "prompt_injection_signals":sanitize_text(&page.to_string()).2,
             "source_status":status,
             "reference":{"kind":"wiki", "project_id":self.project_id, "repository_id":self.repository_id, "page_id":page_id, "revision":revision},
         }))
@@ -5911,7 +5988,13 @@ fn load_cache_checkpoint(
             continue;
         }
         git_cache.bytes = git_cache.bytes.saturating_add(bytes.len());
-        git_cache.entries.insert(entry.key, bytes);
+        git_cache.entries.insert(
+            entry.key,
+            GitDiffEntry {
+                bytes,
+                created_at_ms: entry.created_at_ms,
+            },
+        );
     }
     Ok((state, git_cache))
 }
@@ -5982,7 +6065,7 @@ fn make_cache_checkpoint(
             if key.index_generation != generation {
                 continue;
             }
-            let Ok(diff) = std::str::from_utf8(bytes) else {
+            let Ok(diff) = std::str::from_utf8(&bytes.bytes) else {
                 continue;
             };
             if sanitize_text(diff).0 != diff {
@@ -5991,6 +6074,7 @@ fn make_cache_checkpoint(
             let candidate = PersistedGitDiffEntry {
                 key: key.clone(),
                 diff: diff.to_owned(),
+                created_at_ms: bytes.created_at_ms,
             };
             let candidate_size = serde_json::to_vec(&candidate).ok()?.len();
             if encoded_entry_bytes
@@ -6943,58 +7027,200 @@ fn state_browser(
     request: &ContextAdminRequest,
     generated_at: &str,
 ) -> Result<Value> {
-    if !request.state_key.is_empty() {
-        let value = engine.store.get_json(&request.state_key)?;
-        return Ok(json!({
-            "schema": "context_state_browser.v1",
-            "mode": "entry",
-            "project_id": engine.project_id,
-            "generated_state_only": true,
-            "repo_boundary_enforced": true,
-            "key": request.state_key,
-            "found": value.is_some(),
-            "value": value,
-        }));
-    }
-    let rows = engine
-        .store
-        .iter_json(&request.state_prefix)?
-        .into_iter()
-        .take(usize::from(request.max_entries))
-        .map(|(key, value)| {
-            let mut preview = serde_json::to_string(&value).unwrap_or_default();
-            if preview.len() > 1000 {
-                truncate_string(&mut preview, 1000);
-                preview.push_str("...[truncated]");
+    let mut rows = Vec::new();
+    let mut opened = None;
+    let listing = request.state_key.is_empty();
+    let limit = usize::from(request.max_entries);
+    let mut matched = 0;
+    let now = OffsetDateTime::now_utc();
+    let mut consider = |key: String,
+                        kind: &str,
+                        size: usize,
+                        age: Option<u64>,
+                        remaining: Option<u64>,
+                        value: &dyn Fn() -> Result<Value>|
+     -> Result<()> {
+        if !listing {
+            if key == request.state_key {
+                opened = Some(browser_redact(value()?));
             }
-            json!({
-                "key": key,
-                "schema": value.get("schema").cloned().unwrap_or_default(),
-                "value_type": if value.is_object() {"dict"} else if value.is_array() {"list"} else {"scalar"},
-                "size_chars": value.to_string().len(),
-                "preview": sanitize_text(&preview).0,
-                "created_at": value.get("created_at").cloned().unwrap_or_default(),
-                "updated_at": value.get("updated_at").cloned().unwrap_or_default(),
-                "expires_at": value.get("expires_at").cloned().unwrap_or_default(),
-                "status": value.get("status").cloned().unwrap_or_default(),
-                "namespace": value.get("namespace").cloned().unwrap_or_default(),
-            })
+            return Ok(());
+        }
+        if !key.starts_with(&request.state_prefix) {
+            return Ok(());
+        }
+        matched += 1;
+        if rows.len() >= limit {
+            return Ok(());
+        }
+        let safe = browser_redact(value()?);
+        let updated_at = browser_timestamp(&safe, "updated_at");
+        let created_at = browser_timestamp(&safe, "created_at");
+        let expires_at = browser_timestamp(&safe, "expires_at");
+        let age = age.or_else(|| {
+            updated_at
+                .or(created_at)
+                .map(|timestamp| (now - timestamp).whole_milliseconds().max(0) as u64)
+        });
+        let remaining = remaining.or_else(|| {
+            expires_at.map(|timestamp| (timestamp - now).whole_milliseconds().max(0) as u64)
+        });
+        let mut preview = safe.to_string();
+        if preview.len() > 1000 {
+            truncate_string(&mut preview, 1000);
+            preview.push_str("...[truncated]");
+        }
+        rows.push(json!({
+            "key": key, "type": kind, "schema": safe.get("schema").cloned().unwrap_or_default(),
+            "value_type": if safe.is_object() {"dict"} else if safe.is_array() {"list"} else {"scalar"},
+            "size_chars": size, "age_ms": age, "remaining_ms": remaining, "preview": preview,
+            "created_at": created_at.and_then(|timestamp| timestamp.format(&Rfc3339).ok()),
+            "updated_at": updated_at.and_then(|timestamp| timestamp.format(&Rfc3339).ok()),
+            "expires_at": expires_at.and_then(|timestamp| timestamp.format(&Rfc3339).ok()), "status": safe.get("status"), "namespace": safe.get("namespace"),
+        }));
+        Ok(())
+    };
+    match request.state_source {
+        StateSource::Stored => {
+            if listing {
+                for (key, value) in engine.store.iter_json(&request.state_prefix)? {
+                    let kind = key.split(':').next().unwrap_or("").to_owned();
+                    consider(key, &kind, value.to_string().len(), None, None, &|| {
+                        Ok(value.clone())
+                    })?;
+                }
+            } else if let Some(value) = engine.store.get_json(&request.state_key)? {
+                opened = Some(browser_redact(value));
+            }
+        }
+        StateSource::Memory => {
+            let now = now_millis();
+            let lookup = engine
+                .lookup_cache
+                .lock()
+                .map_err(|_| anyhow!("lookup cache lock poisoned"))?;
+            let mut entries: Vec<_> = lookup.entries.iter().collect();
+            entries.sort_by_key(|(key, _)| &key.0);
+            for (key, entry) in entries {
+                if entry.expires_at <= Instant::now() || entry.expires_at_unix_ms <= now {
+                    continue;
+                }
+                let remaining = entry.expires_at_unix_ms - now;
+                consider(
+                    format!("lookup/{}", key.0),
+                    "lookup",
+                    entry.bytes.len(),
+                    Some((LOOKUP_CACHE_TTL.as_millis() as u64).saturating_sub(remaining)),
+                    Some(remaining),
+                    &|| Ok(serde_json::from_slice(&entry.bytes)?),
+                )?;
+            }
+            drop(lookup);
+            let git = engine
+                .refresh_coordinator
+                .shared
+                .git_diff_cache
+                .lock()
+                .map_err(|_| anyhow!("Git diff cache lock poisoned"))?;
+            for (key, entry) in &git.entries {
+                let id = sha256_text(&serde_json::to_string(key)?);
+                consider(
+                    format!("git_diff/{id}"),
+                    "git_diff",
+                    entry.len(),
+                    (entry.created_at_ms != 0).then(|| now.saturating_sub(entry.created_at_ms)),
+                    None,
+                    &|| Ok(json!({"path":key.path,"diff":String::from_utf8_lossy(&entry.bytes)})),
+                )?;
+            }
+            drop(git);
+            for (path, size) in engine.index().cached_file_sizes() {
+                consider(
+                    format!("file/{}", sha256_text(path)),
+                    "file",
+                    size,
+                    None,
+                    None,
+                    &|| Ok(json!({"path":path,"size_bytes":size})),
+                )?;
+            }
+        }
+    }
+    if !listing {
+        return Ok(
+            json!({"schema":"context_state_browser.v1", "mode":"entry", "project_id":engine.project_id,
+            "generated_state_only":true,"repo_boundary_enforced":true,"key":request.state_key,"found":opened.is_some(),
+            "expired":opened.as_ref().and_then(|value| browser_timestamp(value,"expires_at")).is_some_and(|expiry| expiry <= now),"value":opened}),
+        );
+    }
+    Ok(
+        json!({"schema":"context_state_browser.v1","mode":"list","project_id":engine.project_id,
+        "generated_state_only":true,"repo_boundary_enforced":true,"generated_at":generated_at,"prefix":request.state_prefix,
+        "max_entries":request.max_entries,"entry_count":rows.len(),"truncated":matched > rows.len(),"rows":rows,"prefix_counts":[]}),
+    )
+}
+
+fn browser_timestamp(value: &Value, field: &str) -> Option<OffsetDateTime> {
+    value[field]
+        .as_str()
+        .and_then(|timestamp| OffsetDateTime::parse(timestamp, &Rfc3339).ok())
+        .or_else(|| {
+            value[format!("{field}_unix_seconds")]
+                .as_i64()
+                .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
         })
-        .collect::<Vec<_>>();
-    Ok(json!({
-        "schema": "context_state_browser.v1",
-        "mode": "list",
-        "project_id": engine.project_id,
-        "generated_state_only": true,
-        "repo_boundary_enforced": true,
-        "generated_at": generated_at,
-        "prefix": request.state_prefix,
-        "max_entries": request.max_entries,
-        "entry_count": rows.len(),
-        "truncated": false,
-        "rows": rows,
-        "prefix_counts": [],
-    }))
+}
+
+fn browser_redact(value: Value) -> Value {
+    match value {
+        Value::Object(mut values) => {
+            // Normalized search terms can contain fragments of a secret query
+            // which no longer match the original redaction patterns.
+            if values
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|query| sanitize_text(query).0 != query)
+            {
+                values.remove("terms");
+                if let Some(results) = values.get_mut("results").and_then(Value::as_array_mut) {
+                    for result in results {
+                        if let Some(result) = result.as_object_mut() {
+                            result.remove("terms");
+                        }
+                    }
+                }
+            }
+            Value::Object(
+                values
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let safe_key = sanitize_text(&key).0;
+                        let sensitive = matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "password"
+                                | "passwd"
+                                | "token"
+                                | "api_key"
+                                | "api-key"
+                                | "secret"
+                                | "authorization"
+                        );
+                        (
+                            safe_key,
+                            if sensitive {
+                                json!("[REDACTED]")
+                            } else {
+                                browser_redact(value)
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        Value::Array(values) => Value::Array(values.into_iter().map(browser_redact).collect()),
+        Value::String(value) => Value::String(sanitize_text(&value).0),
+        other => other,
+    }
 }
 
 fn contracts_payload(tool_name: &str, profile: ContractProfile) -> Value {
@@ -7134,7 +7360,7 @@ fn contract_for_tool(tool_name: &str) -> Value {
                 "max_output_chars": "For monitor reports, inline JSON budget (default 12000) plus at most 2048 characters of truncation and retrieval metadata; otherwise a budget override.",
                 "default_output_profile": "Budget profile.",
                 "tool_name": "Filter to one tool.", "contract_profile": "compact or verbose.",
-                "state_prefix": "Generated state prefix.", "state_key": "Exact generated state key.",
+                "state_prefix": "Generated state prefix.", "state_key": "Exact generated state key.", "state_source": "stored (default) or memory (lookup, Git diff and file metadata).",
                 "project_id": "Project selector.", "root_uri": "Repository file URI."
             }),
         ),
@@ -9154,8 +9380,7 @@ mod tests {
     fn wiki_publish_search_pack_and_durable_revision_resolution() {
         let root = tempdir().expect("temporary repository");
         let state = tempdir().expect("temporary state");
-        let markdown =
-            "# Agent wiki fixture\nThe quasar transport retries after a bounded timeout.\n";
+        let markdown = "# Agent wiki fixture\nThe quasar transport retries after a bounded timeout.\ntoken=private-test-secret\n";
         fs::write(root.path().join("README.md"), markdown).expect("markdown source");
         for args in [
             vec!["init", "-b", "main"],
@@ -9175,6 +9400,10 @@ mod tests {
         let engine = ProjectEngine::build_with_state(root.path(), state.path(), "wiki-test")
             .expect("engine");
         let index = engine.index();
+        let redacted_markdown = sanitize_text(markdown).0;
+        let source_id = wiki::markdown_source_id("wiki-test", "README.md");
+        let archive_hash = sha256_text(&redacted_markdown);
+        engine.wiki_store.put_json(&format!("wiki:source_revision:{source_id}:{archive_hash}"), &json!({"source_id":source_id,"sha256":archive_hash,"text":redacted_markdown,"fingerprint":index.snapshot_fingerprint("README.md")})).unwrap();
         let source = json!({
             "id": "readme-quasar",
             "kind": "markdown",
@@ -9284,6 +9513,28 @@ mod tests {
             serde_json::from_slice(&engine.context_lookup(&old_page).expect("old page"))
                 .expect("old page response");
         assert_eq!(old_page["page"]["superseded_by"], "transport-retries-v2");
+        assert_eq!(old_page["history"].as_array().unwrap().len(), 2);
+        assert_eq!(old_page["history_truncated"], false);
+        assert_eq!(old_page["citation_references"][0]["id"], "readme-quasar");
+        assert_eq!(
+            old_page["citation_references"][0]["reference"]["sha256"],
+            archive_hash
+        );
+        let citation_request = serde_json::from_value(
+            json!({"reference":old_page["citation_references"][0]["reference"]}),
+        )
+        .unwrap();
+        let citation: Value =
+            serde_json::from_slice(&engine.result_reference_resolve(&citation_request).unwrap())
+                .unwrap();
+        assert_eq!(citation["status"], "resolved");
+        assert!(citation["excerpt"].as_str().unwrap().contains("[REDACTED]"));
+        assert!(
+            !citation["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("private-test-secret")
+        );
         drop(engine);
         let reopened = ProjectEngine::build_with_state(root.path(), state.path(), "wiki-test")
             .expect("reopened wiki state");
@@ -10170,6 +10421,280 @@ mod tests {
     }
 
     #[test]
+    fn state_browser_redacts_and_reports_truncation() {
+        let root = tempdir().unwrap();
+        let engine = ProjectEngine::build(root.path()).unwrap();
+        let value = json!({"text":"token=unsafe-secret /home/operator/private.txt", "password":"another-secret"});
+        engine.store.put_json("browse:one", &value).unwrap();
+        engine.store.put_json("browse:two", &value).unwrap();
+        let browse =
+            |args| state_browser(&engine, &serde_json::from_value(args).unwrap(), "now").unwrap();
+        let list = browse(json!({"state_prefix":"browse:","max_entries":1}));
+        assert_eq!(list["truncated"], true);
+        assert_eq!(list["entry_count"], 1);
+        let list_all = browse(json!({"state_prefix":"browse:","max_entries":2}));
+        assert_eq!(list_all["truncated"], false);
+        let opened = browse(json!({"state_key":list["rows"][0]["key"]}));
+        assert_eq!(opened["found"], true);
+        for response in [list, opened] {
+            let response = response.to_string();
+            assert!(!response.contains("unsafe-secret"));
+            assert!(!response.contains("another-secret"));
+            assert!(!response.contains("/home/operator"));
+            assert!(response.contains("REDACTED"));
+        }
+        assert_eq!(engine.store.get_json("browse:one").unwrap(), Some(value));
+    }
+
+    #[test]
+    fn state_browser_real_search_redacts_query_terms() {
+        let root = tempdir().unwrap();
+        fs::write(
+            root.path().join("notes.txt"),
+            "token validation documentation\n",
+        )
+        .unwrap();
+        let engine = ProjectEngine::build(root.path()).unwrap();
+        let lookup =
+            serde_json::from_value(json!({"mode":"search", "query":"token=veryprivatesecret"}))
+                .unwrap();
+        let original: Value =
+            serde_json::from_slice(&engine.context_lookup(&lookup).unwrap()).unwrap();
+        assert!(
+            original["terms"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("veryprivatesecret"))
+        );
+        assert!(
+            original["results"][0]["terms"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("veryprivatesecret"))
+        );
+        let browse =
+            |args| state_browser(&engine, &serde_json::from_value(args).unwrap(), "now").unwrap();
+        let list = browse(json!({"state_source":"memory","state_prefix":"lookup/"}));
+        assert_eq!(list["entry_count"], 1);
+        let row = &list["rows"][0];
+        assert!(
+            !row["preview"]
+                .as_str()
+                .unwrap()
+                .contains("veryprivatesecret")
+        );
+        assert!(!list.to_string().contains("veryprivatesecret"));
+        let opened = browse(json!({"state_source":"memory","state_key":row["key"]}));
+        assert_eq!(opened["found"], true);
+        assert!(!opened.to_string().contains("veryprivatesecret"));
+        assert!(
+            opened["value"]["query"]
+                .as_str()
+                .unwrap()
+                .contains("REDACTED")
+        );
+        assert!(opened["value"].get("terms").is_none());
+        assert!(opened["value"]["results"][0].get("terms").is_none());
+        let repeated: Value =
+            serde_json::from_slice(&engine.context_lookup(&lookup).unwrap()).unwrap();
+        assert_eq!(repeated["terms"], original["terms"]);
+        assert_eq!(repeated["cache"]["hit"], true);
+    }
+
+    #[test]
+    fn state_browser_retained_continuation_expiry_and_age() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("notes.txt"), "continuation marker\n").unwrap();
+        let engine = ProjectEngine::build(root.path()).unwrap();
+        let request = serde_json::from_value(
+            json!({"prompt":"continuation marker", "memory_session":"browse-expiry"}),
+        )
+        .unwrap();
+        engine.context_pack(&request).unwrap();
+        let key = continuation_state_key("default", "browse-expiry");
+        let mut record = engine.store.get_json(&key).unwrap().unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        record["updated_at_unix_seconds"] = json!(now - 120);
+        record["expires_at_unix_seconds"] = json!(now + 60);
+        engine.store.put_json(&key, &record).unwrap();
+        let browse =
+            |args| state_browser(&engine, &serde_json::from_value(args).unwrap(), "now").unwrap();
+        let list = browse(json!({"state_prefix":key}));
+        let row = &list["rows"][0];
+        assert!(row["age_ms"].as_u64().unwrap() >= 120_000);
+        assert!(row["remaining_ms"].as_u64().unwrap() > 0);
+        assert!(row["updated_at"].is_string());
+        assert!(row["expires_at"].is_string());
+        assert_eq!(browse(json!({"state_key":key}))["expired"], false);
+        record["expires_at_unix_seconds"] = json!(now - 1);
+        engine.store.put_json(&key, &record).unwrap();
+        let opened = browse(json!({"state_key":key}));
+        assert_eq!(opened["found"], true);
+        assert_eq!(opened["expired"], true);
+        assert_eq!(
+            browse(json!({"state_prefix":key}))["rows"][0]["remaining_ms"],
+            0
+        );
+        assert_eq!(engine.store.get_json(&key).unwrap(), Some(record));
+    }
+
+    #[test]
+    fn state_browser_memory_is_project_local_and_observational() {
+        let root = tempdir().unwrap();
+        let other_root = tempdir().unwrap();
+        fs::write(root.path().join("private.txt"), "source file marker").unwrap();
+        let engine = ProjectEngine::build_with_state(
+            root.path(),
+            root.path().join(".mcp-context-manager"),
+            "alpha",
+        )
+        .unwrap();
+        let other = ProjectEngine::build_with_state(
+            other_root.path(),
+            other_root.path().join(".mcp-context-manager"),
+            "beta",
+        )
+        .unwrap();
+        let key = LookupCacheKey("browse-test".into());
+        let payload = json!({"query":"token=unsafe-secret /home/operator/private.txt"});
+        engine
+            .lookup_cache_insert(
+                key.clone(),
+                serde_json::to_vec(&payload).unwrap(),
+                0,
+                String::new(),
+            )
+            .unwrap();
+        let second_key = LookupCacheKey("second-lookup".into());
+        engine
+            .lookup_cache_insert(
+                second_key.clone(),
+                serde_json::to_vec(&payload).unwrap(),
+                0,
+                String::new(),
+            )
+            .unwrap();
+        let cache_snapshot = || {
+            let cache = engine.lookup_cache.lock().unwrap();
+            let mut order = cache
+                .entries
+                .iter()
+                .map(|(key, entry)| (entry.expires_at, key.0.clone(), entry.expires_at_unix_ms))
+                .collect::<Vec<_>>();
+            order.sort();
+            (order, cache.bytes)
+        };
+        let before = cache_snapshot();
+        let git_key = GitDiffCacheKey {
+            index_generation: 0,
+            head: "head".into(),
+            git_index_len: 0,
+            git_index_modified_nanos: 0,
+            path: "private.txt".into(),
+            file_len: 0,
+            modified_nanos: 0,
+        };
+        let git = &engine.refresh_coordinator.shared.git_diff_cache;
+        git.lock().unwrap().entries.insert(
+            git_key.clone(),
+            GitDiffEntry {
+                bytes: b"token=unsafe-secret /home/operator/private.txt".to_vec(),
+                created_at_ms: now_millis(),
+            },
+        );
+        let second_git_key = GitDiffCacheKey {
+            path: "second.txt".into(),
+            ..git_key.clone()
+        };
+        git.lock().unwrap().entries.insert(
+            second_git_key.clone(),
+            GitDiffEntry {
+                bytes: b"token=unsafe-secret /home/operator/private.txt".to_vec(),
+                created_at_ms: now_millis(),
+            },
+        );
+        let before_git = git
+            .lock()
+            .unwrap()
+            .entries
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let browse = |engine, args| {
+            state_browser(engine, &serde_json::from_value(args).unwrap(), "now").unwrap()
+        };
+        let hits = engine.metrics.lookup_cache_hits.load(Ordering::Relaxed);
+        let git_hits = engine.metrics.git_diff_hits.load(Ordering::Relaxed);
+        let file_hits = engine.index().cache_diagnostics().0;
+        let list = browse(&engine, json!({"state_source":"memory","max_entries":100}));
+        assert_eq!(list["truncated"], false);
+        assert_eq!(list["project_id"], "alpha");
+        for kind in ["lookup", "git_diff", "file"] {
+            let row = list["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["type"] == kind)
+                .unwrap();
+            let args = json!({"state_source":"memory","state_key":row["key"]});
+            let opened = browse(&engine, args.clone());
+            assert_eq!(opened["found"], true);
+            assert_eq!(browse(&other, args)["found"], false);
+            for response in [row, &opened] {
+                let response = response.to_string();
+                assert!(!response.contains("unsafe-secret"));
+                assert!(!response.contains("/home/operator"));
+                assert!(!response.contains("source file marker"));
+                if kind != "file" {
+                    assert!(response.contains("REDACTED"));
+                }
+            }
+        }
+        assert_eq!(
+            browse(&engine, json!({"state_source":"memory","max_entries":1}))["truncated"],
+            true
+        );
+        assert_eq!(
+            browse(&other, json!({"state_source":"memory","max_entries":100}))["entry_count"],
+            0
+        );
+        assert_eq!(before, cache_snapshot());
+        assert_eq!(
+            git.lock()
+                .unwrap()
+                .entries
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            before_git
+        );
+        assert_eq!(
+            engine.metrics.lookup_cache_hits.load(Ordering::Relaxed),
+            hits
+        );
+        assert_eq!(
+            engine.metrics.git_diff_hits.load(Ordering::Relaxed),
+            git_hits
+        );
+        assert_eq!(engine.index().cache_diagnostics().0, file_hits);
+        engine
+            .lookup_cache
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(&key)
+            .unwrap()
+            .expires_at = Instant::now();
+        assert_eq!(
+            browse(
+                &engine,
+                json!({"state_source":"memory","state_key":"lookup/browse-test"})
+            )["found"],
+            false
+        );
+    }
+
+    #[test]
     fn lookup_cache_returns_observable_hit_for_repeated_request() {
         let root = tempdir().expect("temporary repository");
         fs::write(root.path().join("notes.txt"), "cache marker\n").expect("fixture file");
@@ -10326,9 +10851,13 @@ mod tests {
             modified_nanos: 0,
         };
         let mut stale_git = GitDiffCache::default();
-        stale_git
-            .entries
-            .insert(stale_key, b"diff --git a/a b/a\n".to_vec());
+        stale_git.entries.insert(
+            stale_key,
+            GitDiffEntry {
+                bytes: b"diff --git a/a b/a\n".to_vec(),
+                created_at_ms: now_millis(),
+            },
+        );
         let unpromoted = make_cache_checkpoint(
             "restart-test",
             "new-signature",

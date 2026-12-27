@@ -96,6 +96,158 @@ function setup({root, repository, port, state}) {
     };
 }
 
+const browseLimit = 100;
+
+function boundedText(parent, tag, value) {
+    const content = typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? "";
+    text(parent, tag, content.length > 20000 ? content.slice(0, 20000) + "\n[Display truncated]" : content);
+}
+
+function listNotice(parent, rows, truncated) {
+    if (!rows.length) text(parent, "p", "No matching entries.");
+    if (truncated || rows.length > browseLimit) text(parent, "p", "List truncated. More entries may exist.");
+}
+
+function renderCache(parent, payload, open, filter = "", sort = "age") {
+    const rows = (payload.rows ?? []).filter(row => JSON.stringify(row).toLowerCase().includes(filter.toLowerCase()));
+    const age = row => row.age_ms ?? (row.updated_at || row.created_at ? Date.now() - Date.parse(row.updated_at ?? row.created_at) : Infinity);
+    rows.sort((a, b) => sort === "size" ? b.size_chars - a.size_chars : age(a) - age(b));
+    listNotice(parent, rows, payload.truncated);
+    for (const row of rows.slice(0, browseLimit)) {
+        const article = text(parent, "article", "");
+        text(article, "button", row.key).addEventListener("click", () => open(row));
+        const facts = [["Type", row.type ?? row.namespace ?? row.schema], ["Size", row.size_chars + " bytes"]];
+        if (row.type !== "file") facts.push(["Age", row.age_ms == null ? row.updated_at ?? row.created_at : Math.round(row.age_ms / 1000) + " s"],
+            ["Remaining lifetime", row.remaining_ms == null ? row.expires_at ?? (row.type === "git_diff" ? "No time-based expiry" : null) : Math.round(row.remaining_ms / 1000) + " s"]);
+        fields(article, facts);
+        boundedText(article, "pre", row.preview ?? "");
+    }
+}
+
+function renderEntry(parent, result) {
+    if (!result.found) text(parent, "p", "Entry expired or no longer cached.");
+    else {
+        const expiry = result.value?.expires_at_unix_seconds != null ? result.value.expires_at_unix_seconds * 1000 : Date.parse(result.value?.expires_at);
+        if (result.expired || expiry <= Date.now()) text(parent, "p", "Entry expired.");
+        boundedText(parent, "pre", result.value);
+    }
+}
+
+function renderWiki(parent, result, open) {
+    const rows = result.results ?? [];
+    listNotice(parent, rows, result.truncated);
+    for (const row of rows.slice(0, browseLimit)) {
+        const article = text(parent, "article", "");
+        text(article, "button", row.title ?? row.page_id).addEventListener("click", () => open(row));
+        fields(article, [["Owner", row.project_id], ["Status / freshness", row.source_status]]);
+        boundedText(article, "p", row.summary ?? "");
+    }
+}
+
+function renderWikiPage(parent, result, resolve) {
+    const page = result.page ?? result.content ?? result;
+    if (result.status === "missing") return text(parent, "p", "Page or source expired or no longer available.");
+    if (page.prompt_injection_signals?.detected || result.prompt_injection_signals?.detected)
+        text(parent, "p", "Warning: prompt-injection signal detected in this content.").className = "finding";
+    text(parent, "h3", page.title ?? result.source?.title ?? "Wiki detail");
+    fields(parent, [["Project", result.project_id ?? page.project_id ?? result.reference?.project_id], ["Revision", result.revision ?? result.source?.sha256], ["Status", result.source_status ?? result.status]]);
+    if (result.excerpt !== undefined) {
+        boundedText(parent, "pre", result.excerpt);
+        if (result.truncated) text(parent, "p", "Source excerpt truncated.");
+        return;
+    }
+    boundedText(parent, "p", page.summary ?? "");
+    text(parent, "h4", "Claims");
+    if (!(page.claims ?? []).length) text(parent, "p", "No claims.");
+    for (const claim of (page.claims ?? []).slice(0, browseLimit)) {
+        const article = text(parent, "article", "");
+        text(article, "p", claim.status ?? "Unverified");
+        boundedText(article, "p", claim.text ?? "");
+        if ((claim.citations ?? []).length > browseLimit) text(article, "p", "Citation list truncated.");
+        for (const citation of (claim.citations ?? []).slice(0, browseLimit)) {
+            const source = (page.sources ?? []).find(source => (source.id ?? source.source_id) === citation.source_id);
+            const reference = {...(result.citation_references ?? []).find(row => row.id === citation.source_id)?.reference};
+            if (!source?.sha256 || !reference.kind) {
+                text(article, "p", "Citation " + citation.source_id + " (source unavailable)");
+                continue;
+            }
+            const location = citation.location ?? source.location;
+            const rangeKeys = ["start_line", "end_line", "start_byte", "end_byte"];
+            if (source.sha256 !== reference.sha256 && rangeKeys.some(key => location?.[key] != null)) {
+                text(article, "p", "Citation " + citation.source_id + ": exact location unavailable in the redacted source.");
+                boundedText(article, "p", location);
+                continue;
+            }
+            for (const key of rangeKeys)
+                if (location?.[key] != null) reference[key] = location[key];
+            text(article, "button", "Open citation " + citation.source_id).addEventListener("click", () => resolve(reference));
+            if (citation.location) boundedText(article, "p", citation.location);
+        }
+    }
+    if ((page.claims ?? []).length > browseLimit) text(parent, "p", "Claim list truncated.");
+    text(parent, "h4", "Revision history");
+    if (!(result.history ?? []).length) text(parent, "p", "No revision history available.");
+    listNotice(parent, result.history ?? [], result.history_truncated);
+    for (const revision of (result.history ?? []).slice(0, browseLimit))
+        fields(parent, [["Revision", revision.revision], ["Updated", revision.updated_at]]);
+    const raw = text(parent, "details", "");
+    text(raw, "summary", "Full page metadata");
+    boundedText(raw, "pre", result);
+}
+
+function parameterRows(schema, root = schema, prefix = "", depth = 0) {
+    if (!schema || depth > 12) return [];
+    const dereference = value => value.$ref?.startsWith("#/") ? value.$ref.slice(2).split("/").reduce((object, key) => object?.[key], root) ?? value : value;
+    schema = dereference(schema);
+    const rows = [];
+    for (const [name, raw] of Object.entries(schema.properties ?? {})) {
+        const value = dereference(raw);
+        const alternatives = value.anyOf ?? value.oneOf ?? [];
+        const path = prefix + name;
+        const types = value.type ?? alternatives.map(option => dereference(option).type ?? "object").join(" | ");
+        const allowed = value.enum ?? alternatives.flatMap(option => dereference(option).enum ?? (option.const === undefined ? [] : [option.const]));
+        rows.push([path, Array.isArray(types) ? types.join(" | ") : types || "object", (schema.required ?? []).includes(name) ? "Yes" : "No",
+            raw.default === undefined && value.default === undefined ? "—" : JSON.stringify(raw.default === undefined ? value.default : raw.default), allowed.length ? JSON.stringify(allowed) : "—"]);
+        for (const child of [value, ...alternatives]) {
+            rows.push(...parameterRows(child, root, path + ".", depth + 1));
+            const items = dereference(child).items;
+            if (items) rows.push(...parameterRows(items, root, path + "[].", depth + 1));
+        }
+    }
+    return rows;
+}
+
+function renderTools(parent, tools, resources, open) {
+    const toolRows = tools.tools ?? [];
+    listNotice(parent, toolRows, tools.nextCursor);
+    for (const tool of toolRows.slice(0, browseLimit)) {
+        const article = text(parent, "article", "");
+        text(article, "h3", tool.name);
+        boundedText(article, "p", tool.description ?? "");
+        const table = text(article, "table", "");
+        const head = text(table, "tr", "");
+        for (const label of ["Name", "Type", "Required", "Default", "Allowed values"]) text(head, "th", label);
+        const rows = parameterRows(tool.inputSchema);
+        for (const row of rows.slice(0, browseLimit)) {
+            const tr = text(table, "tr", "");
+            for (const cell of row) boundedText(tr, "td", cell);
+        }
+        if (rows.length > browseLimit) text(article, "p", "Parameter list truncated.");
+        const raw = text(article, "details", "");
+        text(raw, "summary", "Raw schema");
+        boundedText(raw, "pre", tool.inputSchema);
+    }
+    text(parent, "h3", "Resources");
+    const resourceRows = resources.resources ?? [];
+    listNotice(parent, resourceRows, resources.nextCursor);
+    for (const resource of resourceRows.slice(0, browseLimit)) {
+        const article = text(parent, "article", "");
+        text(article, "button", resource.name ?? resource.uri).addEventListener("click", () => open(resource.uri));
+        text(article, "p", resource.uri);
+        boundedText(article, "p", resource.description ?? "");
+    }
+}
+
 function start(document) {
     const byId = id => document.getElementById(id);
     let token = "", config, watcher, catalogue, busy = false, acting = false, selected = "", view = "overview", sequence = 0;
@@ -108,21 +260,83 @@ function start(document) {
         if (!response.ok) throw new Error("HTTP " + response.status);
         return response.json();
     }
-    async function admin(mode, args = {}) {
+    async function mcp(method, params = {}) {
         const version = "2026-07-28";
-        const result = await request("/mcp", {
-            method: "POST",
-            headers: {"Content-Type": "application/json", Accept: "application/json, text/event-stream",
-                "MCP-Protocol-Version": version, "Mcp-Method": "tools/call", "Mcp-Name": "context_admin"},
-            body: JSON.stringify({jsonrpc: "2.0", id: ++sequence, method: "tools/call", params: {
-                name: "context_admin", arguments: {mode, ...args},
+        const headers = {"Content-Type": "application/json", Accept: "application/json, text/event-stream",
+            "MCP-Protocol-Version": version, "Mcp-Method": method};
+        if (method === "tools/call") headers["Mcp-Name"] = params.name;
+        if (method === "resources/read") headers["Mcp-Name"] = params.uri;
+        const result = await request("/mcp", {method: "POST", headers,
+            body: JSON.stringify({jsonrpc: "2.0", id: ++sequence, method, params: {...params,
                 _meta: {"io.modelcontextprotocol/protocolVersion": version,
                     "io.modelcontextprotocol/clientInfo": {name: "operator-ui", version: "1.0"},
-                    "io.modelcontextprotocol/clientCapabilities": {}}
-            }})
-        });
+                    "io.modelcontextprotocol/clientCapabilities": {}}}})});
         if (result.error || result.result?.isError) throw new Error(result.error?.message || result.result.content?.[0]?.text || "Tool failed");
-        return JSON.parse(result.result.content[0].text);
+        return result.result;
+    }
+    async function tool(name, args) {
+        return JSON.parse((await mcp("tools/call", {name, arguments: args})).content[0].text);
+    }
+    function admin(mode, args = {}) { return tool("context_admin", {mode, ...args}); }
+    let browseView = "cache", browseSequence = 0;
+    async function browse() {
+        const generation = ++browseSequence;
+        const options = byId("browse-options"), list = byId("browse-list"), detail = byId("browse-detail");
+        options.replaceChildren(); list.replaceChildren(); detail.replaceChildren();
+        byId("browse-project").textContent = selected ? "Selected project: " + byId("project").selectedOptions[0]?.textContent : "Select a project in Projects.";
+        if (!selected && browseView !== "tools") return;
+        const args = selected ? selector() : {};
+        const current = () => generation === browseSequence && view === "browse";
+        const pending = new WeakMap();
+        const load = async (parent, operation, render) => {
+            const ticket = {};
+            pending.set(parent, ticket);
+            const active = () => current() && pending.get(parent) === ticket;
+            parent.textContent = "Loading…";
+            try {
+                const result = await operation();
+                if (active()) { parent.replaceChildren(); render(parent, result); }
+            } catch (error) { if (active()) parent.textContent = "Error: " + error.message; }
+        };
+        const select = (label, values) => {
+            const wrapper = text(options, "label", label);
+            const control = text(wrapper, "select", "");
+            for (const [value, name] of values) text(control, "option", name).value = value;
+            control.value = values[0][0];
+            return control;
+        };
+        if (browseView === "cache") {
+            const source = select("Cache", [["stored", "Stored entries"], ["memory", "In-memory entries"]]);
+            const sort = select("Sort", [["age", "Newest first"], ["size", "Largest first"]]);
+            const prefix = text(text(options, "label", "Type/key prefix"), "input", "");
+            const filter = text(text(options, "label", "Filter displayed entries"), "input", "");
+            let payload;
+            const render = () => {
+                list.replaceChildren();
+                renderCache(list, payload, row => load(detail, () => admin("state_browser", {...args, state_source: source.value, state_key: row.key}), renderEntry), filter.value, sort.value);
+            };
+            const reload = () => load(list, () => admin("state_browser", {...args, state_source: source.value, state_prefix: prefix.value, max_entries: browseLimit}), (_, result) => { payload = result; render(); });
+            const reloadSource = () => { pending.delete(detail); detail.replaceChildren(); payload = undefined; return reload(); };
+            source.addEventListener("change", reloadSource);
+            text(options, "button", "Load entries").addEventListener("click", reloadSource);
+            sort.addEventListener("change", () => { if (payload) render(); });
+            filter.addEventListener("input", () => { if (payload) render(); });
+            await reload();
+        } else if (browseView === "wiki") {
+            const scope = select("Scope", [["selected_project", "This project"], ["all_authorized", "All projects"]]);
+            const query = text(text(options, "label", "Search wiki"), "input", "");
+            const status = text(options, "div", "Loading wiki status…");
+            const resolve = reference => load(detail, () => tool("result_reference_resolve", {reference, project_id: reference.project_id}), (parent, result) => renderWikiPage(parent, result, resolve));
+            const search = () => { pending.delete(detail); detail.replaceChildren(); return load(list, () => tool("context_lookup", {...args, mode: "wiki_search", wiki_scope: scope.value, query: query.value, max_results: browseLimit}), (parent, result) => renderWiki(parent, result, row => {
+                if (row.reference?.kind === "wiki_source") return resolve(row.reference);
+                return load(detail, () => tool("context_lookup", {mode: "wiki_get", path: row.page_id, project_id: row.project_id}), (parent, page) => renderWikiPage(parent, page, resolve));
+            })); };
+            text(options, "button", "Search").addEventListener("click", search);
+            scope.addEventListener("change", search);
+            await Promise.all([search(), load(status, () => admin("wiki", {...args, action: "status"}), (parent, result) => fields(parent, [["Generation", result.generation], ["Chunks", result.chunk_count], ["Refresh", result.source_refresh?.status]]))]);
+        } else {
+            await load(list, () => Promise.all([mcp("tools/list"), mcp("resources/list")]), (parent, [tools, resources]) => renderTools(parent, tools, resources, uri => load(detail, () => mcp("resources/read", {uri}), (parent, result) => boundedText(parent, "pre", result))));
+        }
     }
     function overview(health, catalogueError) {
         const el = byId("diagnostics");
@@ -166,6 +380,7 @@ function start(document) {
             byId("connection").textContent = "Connected · " + health.version;
             if (projects.data) catalogue = projects.data;
             const select = byId("project");
+            const priorSelection = selected;
             const options = [["", "Select a project"], ["default", "Configured default repository"],
                 ...(catalogue?.projects ?? []).map(project => ["project:" + project.project_id, project.name + " (" + project.project_id + ")"])];
             if (JSON.stringify(options) !== JSON.stringify(Array.from(select.options, option => [option.value, option.textContent]))) {
@@ -176,6 +391,7 @@ function start(document) {
             }
             byId("catalogue-status").textContent = projects.error ? "Project catalogue unavailable: " + projects.error + (catalogue ? " (showing last known projects)" : "") : "";
             controls();
+            if (view === "browse" && priorSelection !== selected) browse();
             if (view === "projects" && selected) {
                 const id = selected;
                 byId("project-status").textContent = "Loading project…";
@@ -242,6 +458,7 @@ function start(document) {
     byId("connect").addEventListener("click", () => {
         token = byId("token").value;
         byId("token").value = "";
+        if (view === "browse") browse();
         refresh();
     });
     for (const button of document.querySelectorAll("[data-view]")) button.addEventListener("click", () => {
@@ -251,8 +468,11 @@ function start(document) {
             if (nav === button) nav.setAttribute("aria-current", "page");
             else nav.removeAttribute("aria-current");
         }
+        if (view === "browse") return browse();
+        browseSequence++;
         return refresh();
     });
+    for (const button of document.querySelectorAll("[data-browse]")) button.addEventListener("click", () => { browseView = button.dataset.browse; return browse(); });
     byId("project").addEventListener("change", event => {
         selected = event.target.value;
         watcher = undefined;
@@ -297,5 +517,5 @@ function start(document) {
     setInterval(refresh, 5000);
     return refresh();
 }
-if (typeof module !== "undefined") module.exports = {text, findings, projectDetails, setup, start};
+if (typeof module !== "undefined") module.exports = {text, findings, projectDetails, setup, start, renderCache, renderEntry, renderWiki, renderWikiPage, renderTools, parameterRows};
 if (typeof document !== "undefined") start(document);

@@ -1117,9 +1117,15 @@ impl ProjectRegistry {
         } else {
             None
         };
+        let (results, truncated) = self.shared_wiki.search_for_checkout_bounded(
+            &request.query,
+            selected.as_deref(),
+            Some(active.project_id()),
+            usize::from(request.max_results),
+            false,
+        )?;
         Ok(
-            json!({"schema":"agent_wiki.search.v1", "generation":self.shared_wiki.generation(),
-            "results":self.shared_wiki.search_for_checkout(&request.query,selected.as_deref(),Some(active.project_id()),usize::from(request.max_results),false)?}),
+            json!({"schema":"agent_wiki.search.v1", "generation":self.shared_wiki.generation(), "results":results, "truncated":truncated}),
         )
     }
 
