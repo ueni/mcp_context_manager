@@ -174,9 +174,24 @@ fn licence_files(source: &Path) -> Result<Vec<PathBuf>> {
     {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        // Licence documents may have a text extension, no extension, or a
+        // dotted licence identifier or component name (as in these sources).
+        let document = Path::new(&name).extension().is_none_or(|extension| {
+            matches!(
+                extension.to_str(),
+                Some("txt" | "text" | "md" | "markdown" | "rst")
+            )
+        }) || matches!(
+            name.as_str(),
+            "license-apache-2.0"
+                | "license-apache-2.0_with_llvm-exception"
+                | "license.bsd-3-clause"
+                | "license.httprouter"
+        );
         // Crates such as fastdivide name the full texts MIT-LICENSE.txt and
         // ZLIB-LICENSE.txt alongside a short LICENSE.txt summary.
         if entry.path().is_file()
+            && document
             && (is_attribution_file(&entry.path())
                 || ["license", "licence", "copying"]
                     .iter()
@@ -651,11 +666,19 @@ fn copyright_lines(text: &str) -> impl Iterator<Item = String> + '_ {
             .or_else(|| lower.strip_prefix("copyright: "))?;
         // Exclude template placeholders and references to copyright in licence
         // conditions, while accepting holder names without dates or symbols.
-        if holder.contains("<copyright holders>")
-            || holder
-                .trim_start_matches("(c)")
-                .trim_start()
-                .starts_with(['<', '[', '{'])
+        if [
+            "<copyright holders>",
+            "[yyyy]",
+            "{yyyy}",
+            "[year]",
+            "{year}",
+            "<year>",
+            "[name of copyright owner]",
+            "{name of copyright owner}",
+            "[fullname]",
+        ]
+        .iter()
+        .any(|placeholder| holder.contains(placeholder))
             || [
                 "notice",
                 "holder",

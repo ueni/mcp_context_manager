@@ -252,7 +252,8 @@ fn licence_check_names_unapproved_and_missing_text_components() {
 fn notices_use_standard_text_when_source_omits_it() {
     let fixture = Fixture::new();
     fixture.populate("MIT OR Apache-2.0", None);
-    fixture.write("LICENSES/MIT.txt", "Standard MIT text\n");
+    let standard = "Copyright [yyyy] [name of copyright owner]\nCopyright {yyyy} {name of copyright owner}\nStandard MIT text\n";
+    fixture.write("LICENSES/MIT.txt", standard);
     success(fixture.run(&["notices", "notices.txt"]));
     let report = fixture.json("notices.json");
     let entry = component(&report, "react");
@@ -263,7 +264,7 @@ fn notices_use_standard_text_when_source_omits_it() {
             .contains("No copyright notice supplied")
     );
     let index = entry["texts"][0].as_u64().unwrap() as usize;
-    assert_eq!(report["texts"][index], "Standard MIT text\n");
+    assert_eq!(report["texts"][index], standard);
 }
 
 #[test]
@@ -310,7 +311,7 @@ fn notices_preserve_real_licence_terms_and_copyright_holders() {
     fixture.populate("MIT", Some("Fixture MIT licence text\n"));
     // Use the actual pinned package sources while keeping the npm fixture offline.
     let manifest = fs::read_to_string(fixture.0.join("Cargo.toml")).unwrap();
-    fixture.write("Cargo.toml", format!("{manifest}\n[dependencies]\nfastdivide = '=0.4.2'\nutf8_iter = '=1.0.4'\nsync_wrapper = '=1.0.2'\ntracing-core = {{ version = '=0.1.36', default-features = false }}\n"));
+    fixture.write("Cargo.toml", format!("{manifest}\n[dependencies]\nfastdivide = '=0.4.2'\nsketches-ddsketch = '=0.4.0'\nutf8_iter = '=1.0.4'\nsync_wrapper = '=1.0.2'\ntracing-core = {{ version = '=0.1.36', default-features = false }}\n"));
     success(
         Command::new("cargo")
             .args(["generate-lockfile", "--offline"])
@@ -343,6 +344,10 @@ fn notices_preserve_real_licence_terms_and_copyright_holders() {
         );
     }
     assert_eq!(
+        component(&report, "sketches-ddsketch")["copyright"],
+        "Copyright [2019] [Mike Heffner]"
+    );
+    assert_eq!(
         component(&report, "utf8_iter")["copyright"],
         "Copyright Mozilla Foundation"
     );
@@ -355,4 +360,35 @@ fn notices_preserve_real_licence_terms_and_copyright_holders() {
     assert_eq!(spin["scope"], "required");
     assert_eq!(spin["version"], "0.5.2");
     assert_eq!(component(&report, "tracing-core spin")["version"], "0.5.2");
+}
+
+#[test]
+fn licence_named_source_files_are_not_licence_documents() {
+    for filename in ["check-license.js", "license-check.js", "copyright.py"] {
+        let fixture = Fixture::new();
+        fixture.populate("ISC", None);
+        let source = "// Executable package script\n";
+        fixture.write(
+            &format!("src/contextd/web/node_modules/react/{filename}"),
+            source,
+        );
+        let output = fixture.run(&["license-check"]);
+        assert!(!output.status.success(), "accepted {filename}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("react") && stderr.contains("missing licence text"),
+            "{stderr}"
+        );
+        let standard = "ISC licence terms fixture\n";
+        fixture.write("LICENSES/ISC.txt", standard);
+        success(fixture.run(&["notices", "notices.txt"]));
+        let report = fixture.json("notices.json");
+        let entry = component(&report, "react");
+        let references = entry["texts"].as_array().unwrap();
+        assert_eq!(references.len(), 1);
+        assert_eq!(
+            report["texts"][references[0].as_u64().unwrap() as usize],
+            standard
+        );
+    }
 }
