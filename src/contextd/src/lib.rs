@@ -429,7 +429,8 @@ async fn run_http(registry: Arc<ProjectRegistry>) -> Result<()> {
     let address: SocketAddr = format!("{host}:{port}")
         .parse()
         .context("HOST and PORT must form a valid socket address")?;
-    let security = Arc::new(HttpSecurity::from_env(&host, port)?);
+    let web_ui = env::var("MCP_HTTP_WEB_UI").as_deref() == Ok("1");
+    let security = Arc::new(HttpSecurity::from_env(&host, port, web_ui)?);
 
     let cancellation = CancellationToken::new();
     let mut local_sessions = LocalSessionManager::default();
@@ -453,7 +454,7 @@ async fn run_http(registry: Arc<ProjectRegistry>) -> Result<()> {
         registry: Arc::clone(&registry),
         security: Arc::clone(&security),
         mcp_sessions: Arc::clone(&session_manager),
-        web_ui: env::var("MCP_HTTP_WEB_UI").as_deref() == Ok("1"),
+        web_ui,
         loopback: address.ip().is_loopback(),
     };
     let app = Router::new()
@@ -873,8 +874,20 @@ fn rest_error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+fn default_http_origins(port: u16, web_ui: bool) -> Vec<String> {
+    let mut origins = vec![
+        format!("http://localhost:{port}"),
+        format!("http://127.0.0.1:{port}"),
+    ];
+    // Browsers omit the default HTTP port when serializing Origin.
+    if web_ui && port == 80 {
+        origins.extend(["http://localhost".to_owned(), "http://127.0.0.1".to_owned()]);
+    }
+    origins
+}
+
 impl HttpSecurity {
-    fn from_env(host: &str, port: u16) -> Result<Self> {
+    fn from_env(host: &str, port: u16, web_ui: bool) -> Result<Self> {
         let configured_hosts = split_csv_env("MCP_HTTP_ALLOWED_HOSTS");
         let allowed_hosts = if configured_hosts.is_empty() {
             let mut hosts = vec![
@@ -895,10 +908,7 @@ impl HttpSecurity {
         };
         let configured_origins = split_csv_env("MCP_HTTP_ALLOWED_ORIGINS");
         let allowed_origins = if configured_origins.is_empty() {
-            vec![
-                format!("http://localhost:{port}"),
-                format!("http://127.0.0.1:{port}"),
-            ]
+            default_http_origins(port, web_ui)
         } else {
             configured_origins
         };
@@ -1054,6 +1064,22 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt;
     use std::time::Instant;
+
+    #[test]
+    fn web_ui_default_port_origins() {
+        let origins = default_http_origins(80, true);
+        assert!(origins.contains(&"http://localhost".to_owned()));
+        assert!(origins.contains(&"http://127.0.0.1".to_owned()));
+        assert!(origins.contains(&"http://127.0.0.1:80".to_owned()));
+        assert_eq!(
+            default_http_origins(80, false),
+            ["http://localhost:80", "http://127.0.0.1:80"]
+        );
+        assert_eq!(
+            default_http_origins(8765, true),
+            ["http://localhost:8765", "http://127.0.0.1:8765"]
+        );
+    }
 
     #[test]
     fn freshness_unavailable_is_a_retryable_http_error() {

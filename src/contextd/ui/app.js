@@ -67,10 +67,12 @@ function setup({root, repository, port, state}) {
     if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)
         throw new Error("Port must be an integer from 1 to 65535.");
     port = String(Number(port));
+    const originPort = port === "80" ? "" : ":" + port;
+    const origins = ["localhost", "127.0.0.1"].map(host => "http://" + host + originPort).join(",");
     const env = {
         MCP_TRANSPORT: "streamable-http", HOST: "127.0.0.1", PORT: port,
         REPO_PATH: repository, MCP_CONTEXT_ALLOWED_ROOTS: root,
-        MCP_CONTEXT_STATE_DIR: state, MCP_HTTP_WEB_UI: "1"
+        MCP_CONTEXT_STATE_DIR: state, MCP_HTTP_WEB_UI: "1", MCP_HTTP_ALLOWED_ORIGINS: origins
     };
     const quote = value => '"' + value.replace(/[\\"$]/g, c => "\\" + c) + '"';
     const unitQuote = value => '"' + value.replace(/[\\"]/g, c => "\\" + c).replace(/%/g, "%%") + '"';
@@ -78,8 +80,7 @@ function setup({root, repository, port, state}) {
     const relative = repository.slice(root.length).replace(/^\/+/, "");
     const containerEnv = {...env, HOST: "0.0.0.0", PORT: "8000", REPO_PATH: "/workspace-roots" + (relative ? "/" + relative : ""),
         MCP_CONTEXT_ROOT_MAPPINGS: root + "=/workspace-roots", MCP_CONTEXT_STATE_DIR: "/state",
-        MCP_HTTP_ALLOWED_HOSTS: "localhost,127.0.0.1,localhost:" + port + ",127.0.0.1:" + port,
-        MCP_HTTP_ALLOWED_ORIGINS: "http://localhost:" + port + ",http://127.0.0.1:" + port};
+        MCP_HTTP_ALLOWED_HOSTS: [...new Set(["localhost", "127.0.0.1", "localhost:" + port, "127.0.0.1:" + port, "127.0.0.1:8000"])].join(",")};
     const url = "http://127.0.0.1:" + port + "/mcp";
     return {
         "Environment file": Object.entries(env).map(([k,v]) => k + "=" + quote(v)).join("\n"),
@@ -97,7 +98,7 @@ function setup({root, repository, port, state}) {
 
 function start(document) {
     const byId = id => document.getElementById(id);
-    let token = "", config, watcher, busy = false, acting = false, selected = "", view = "overview", sequence = 0;
+    let token = "", config, watcher, catalogue, busy = false, acting = false, selected = "", view = "overview", sequence = 0;
     const selector = () => selected === "default" ? {} : {project_id: selected.slice(8)};
     async function request(path, options = {}) {
         const headers = {...options.headers};
@@ -123,14 +124,14 @@ function start(document) {
         if (result.error || result.result?.isError) throw new Error(result.error?.message || result.result.content?.[0]?.text || "Tool failed");
         return JSON.parse(result.result.content[0].text);
     }
-    function overview(health, projects) {
+    function overview(health, catalogueError) {
         const el = byId("diagnostics");
         el.replaceChildren();
         const article = text(el, "article", "");
         text(article, "h3", "Server");
         const facts = [
             ["Version", config.version], ["Health", health.status], ["Transport", config.transport],
-            ["Discovered projects", projects.total_count ?? projects.projects.length],
+            ["Discovered projects", catalogue ? (catalogue.total_count ?? catalogue.projects.length) + (catalogueError ? " (last known)" : "") : "Unavailable"],
             ["Bind", config.bind_loopback ? "Loopback" : "Non-loopback"],
             ["Authentication", config.authentication ? "Enabled" : "Disabled"],
             ["Allowed roots", config.allowed_roots], ["Missing roots", config.missing_roots],
@@ -141,6 +142,7 @@ function start(document) {
         ];
         fields(article, facts);
         const list = findings(config, watcher);
+        if (catalogueError) list.push(["Warning", "Project catalogue unavailable: " + catalogueError, "Check server logs and retry."]);
         if (!list.length) text(el, "p", "No configuration findings.");
         for (const [severity, explanation, action] of list) {
             const item = text(el, "p", severity + " · " + explanation + " " + action);
@@ -157,19 +159,22 @@ function start(document) {
         busy = true;
         try {
             const [health, diagnostics, projects] = await Promise.all([
-                request("/healthz"), request("/v1/diagnostics"), admin("projects", {max_entries: 1000})
+                request("/healthz"), request("/v1/diagnostics"),
+                admin("projects", {max_entries: 1000}).then(data => ({data}), error => ({error: String(error.message || error)}))
             ]);
             config = diagnostics;
             byId("connection").textContent = "Connected · " + health.version;
+            if (projects.data) catalogue = projects.data;
             const select = byId("project");
             const options = [["", "Select a project"], ["default", "Configured default repository"],
-                ...projects.projects.map(project => ["project:" + project.project_id, project.name + " (" + project.project_id + ")"])];
+                ...(catalogue?.projects ?? []).map(project => ["project:" + project.project_id, project.name + " (" + project.project_id + ")"])];
             if (JSON.stringify(options) !== JSON.stringify(Array.from(select.options, option => [option.value, option.textContent]))) {
                 select.replaceChildren();
                 for (const [value, label] of options) text(select, "option", label).value = value;
                 select.value = selected;
                 selected = select.value;
             }
+            byId("catalogue-status").textContent = projects.error ? "Project catalogue unavailable: " + projects.error + (catalogue ? " (showing last known projects)" : "") : "";
             controls();
             if (view === "projects" && selected) {
                 const id = selected;
@@ -178,6 +183,8 @@ function start(document) {
                 if (id === selected) {
                     const el = byId("details");
                     const open = new Set(Array.from(el.querySelectorAll("details[open]"), detail => detail.querySelector("summary").textContent));
+                    const active = document.activeElement;
+                    const focusedSummary = el.contains(active) && active.tagName === "SUMMARY" ? active.textContent : null;
                     el.replaceChildren();
                     const card = (title, payload, summary = []) => panel(el, title, payload, summary, open.has("Full " + title.toLowerCase()));
                     for (const item of details) {
@@ -212,14 +219,18 @@ function start(document) {
                             ]));
                         }
                     }
+                    if (focusedSummary !== null) {
+                        const replacement = Array.from(el.querySelectorAll("summary")).find(summary => summary.textContent === focusedSummary);
+                        (replacement ?? byId("project")).focus({preventScroll: true});
+                    }
                     watcher = details[2].data?.metrics?.index_freshness?.watcher;
                     byId("project-status").textContent = details.some(item => item.error) ? "Some project data failed to load." : "Updated " + new Date().toLocaleTimeString();
                 }
             } else if (view === "projects") {
                 byId("details").replaceChildren();
-                byId("project-status").textContent = projects.projects.length ? "Select a project." : "No discovered projects. Select the configured default repository.";
+                byId("project-status").textContent = catalogue?.projects.length || projects.error ? "Select a project." : "No discovered projects. Select the configured default repository.";
             }
-            overview(health, projects);
+            overview(health, projects.error);
             if (view === "control") {
                 try { byId("usage").textContent = (await admin("monitor_usage", {action: "status"})).enabled ? "Enabled" : "Disabled"; }
                 catch (error) { byId("usage").textContent = error.message; }
@@ -240,14 +251,14 @@ function start(document) {
             if (nav === button) nav.setAttribute("aria-current", "page");
             else nav.removeAttribute("aria-current");
         }
-        refresh();
+        return refresh();
     });
     byId("project").addEventListener("change", event => {
         selected = event.target.value;
         watcher = undefined;
         byId("details").replaceChildren();
         controls();
-        refresh();
+        return refresh();
     });
     for (const button of document.querySelectorAll("[data-mode]")) button.addEventListener("click", async () => {
         const {mode, action} = button.dataset;
@@ -284,7 +295,7 @@ function start(document) {
     controls();
     document.addEventListener("visibilitychange", refresh);
     setInterval(refresh, 5000);
-    refresh();
+    return refresh();
 }
-if (typeof module !== "undefined") module.exports = {text, findings, projectDetails, setup};
+if (typeof module !== "undefined") module.exports = {text, findings, projectDetails, setup, start};
 if (typeof document !== "undefined") start(document);

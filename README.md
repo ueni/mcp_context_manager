@@ -457,7 +457,11 @@ Set `MCP_HTTP_WEB_UI=1` with `MCP_TRANSPORT=streamable-http` and open
 measurements, provides maintenance controls and generates local service and
 client configuration snippets. The app uses sessionless MCP on the same origin.
 It asks for a configured bearer token and holds it only in page memory.
-Setup values are processed locally in the browser.
+Setup values are processed locally in the browser. The generated Compose
+configuration admits its internal health check independently of the published
+port. For HTTP port 80, browser-origin allowlists use the normalized origins
+`http://localhost` and `http://127.0.0.1` without a port suffix; the enabled
+web app also accepts these origins when the server uses its default allowlist.
 
 For a remote installation bound to loopback, forward the server port through SSH:
 
