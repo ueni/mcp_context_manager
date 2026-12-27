@@ -124,6 +124,11 @@ For portable agent guidance, read
   or diagnostic and add focused tests.
 - Preserve deterministic field order for public compact output where practical.
 - Do not commit generated state unless it is an intentional fixture or sample.
+- Commit the reproducible operator frontend build in `src/contextd/web/dist/`
+  with source changes. Run `npm ci --no-audit --no-fund`, `npm run lint`,
+  `npm test` and `npm run build` in `src/contextd/web/`. Runtime npm dependencies
+  must use permissive licences and their licence texts ship with the build.
+  Rust builds embed the assets without Node.js.
 
 ## Validation
 

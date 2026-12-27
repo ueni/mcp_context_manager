@@ -15,7 +15,7 @@ impl Drop for Server {
     }
 }
 
-fn request(port: u16, path: &str, host: &str, headers: &str) -> String {
+fn request_bytes(port: u16, path: &str, host: &str, headers: &str) -> Vec<u8> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -25,9 +25,13 @@ fn request(port: u16, path: &str, host: &str, headers: &str) -> String {
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n"
     )
     .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
     response
+}
+
+fn request(port: u16, path: &str, host: &str, headers: &str) -> String {
+    String::from_utf8_lossy(&request_bytes(port, path, host, headers)).into_owned()
 }
 
 #[test]
@@ -87,23 +91,49 @@ fn web_ui_http() {
         assert!(get("/").ends_with("mcp-context-manager"));
         assert!(get("/healthz").starts_with("HTTP/1.1 200"));
         if !enabled {
-            for path in ["/ui/", "/ui/app.js", "/ui/style.css", "/v1/diagnostics"] {
+            for path in ["/ui/", "/ui/app.js", "/ui/index.css", "/v1/diagnostics"] {
                 assert!(get(path).starts_with("HTTP/1.1 404"));
                 assert!(request(port, path, &host, "").starts_with("HTTP/1.1 404"));
             }
             continue;
         }
-        for (path, content_type) in [
-            ("/ui/", "text/html"),
-            ("/ui/app.js", "text/javascript"),
-            ("/ui/style.css", "text/css"),
-        ] {
-            let response = request(port, path, &host, "");
-            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-            let headers = response.split("\r\n\r\n").next().unwrap();
+        let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/dist");
+        let mut files = std::fs::read_dir(&dist)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .collect::<Vec<_>>();
+        files.push(dist.join("index.html"));
+        for (index, file) in files.iter().enumerate() {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            let path = if index == files.len() - 1 {
+                "/ui/".to_owned()
+            } else {
+                format!("/ui/{name}")
+            };
+            let path = path.as_str();
+            let content_type = match file.extension().unwrap().to_str().unwrap() {
+                "html" => "text/html; charset=utf-8",
+                "js" => "text/javascript; charset=utf-8",
+                "css" => "text/css; charset=utf-8",
+                "txt" => "text/plain; charset=utf-8",
+                "woff2" => "font/woff2",
+                other => panic!("unexpected build asset type: {other}"),
+            };
+            let response = request_bytes(port, path, &host, "");
+            let boundary = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap();
+            let headers = std::str::from_utf8(&response[..boundary]).unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+            assert_eq!(
+                &response[boundary + 4..],
+                std::fs::read(file).unwrap(),
+                "{path}"
+            );
             for header in [
-                format!("content-type: {content_type}; charset=utf-8"),
-                "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".to_owned(),
+                format!("content-type: {content_type}"),
+                "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o=' 'sha256-gYiS/BvZvRcK27JIXTuwhZ3hs2+VJ1X+2gUlE+farlg='; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".to_owned(),
                 "x-content-type-options: nosniff".to_owned(),
                 "referrer-policy: no-referrer".to_owned(),
                 "cache-control: no-cache".to_owned(),
@@ -163,15 +193,25 @@ fn web_ui_http() {
 }
 
 #[test]
-fn web_ui_javascript() {
-    let result = Command::new("node")
-        .args(["--test", "tests/web_ui.test.cjs"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status();
-    match result {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("Skipping web UI JavaScript tests: Node.js is not installed")
-        }
-        other => assert!(other.unwrap().success()),
+fn web_ui_build_files() {
+    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/dist");
+    let html = std::fs::read_to_string(dist.join("index.html")).unwrap();
+    assert!(!html.contains("<style"));
+    assert!(!html.contains("style="));
+    for tag in html.split('<').filter(|tag| tag.starts_with("script")) {
+        assert!(tag.contains("src=\"/ui/"));
+    }
+    let css = std::fs::read_to_string(dist.join("index.css")).unwrap();
+    for asset in html
+        .split('"')
+        .chain(css.split(|ch: char| ch.is_whitespace() || matches!(ch, '(' | ')' | '\'' | '"')))
+        .filter_map(|value| value.strip_prefix("/ui/"))
+    {
+        assert!(dist.join(asset).is_file(), "missing asset: {asset}");
+    }
+    for file in std::fs::read_dir(&dist).unwrap() {
+        let file = file.unwrap();
+        let name = file.file_name();
+        assert!(!name.to_string_lossy().ends_with(".map"));
     }
 }
