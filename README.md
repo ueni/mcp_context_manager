@@ -456,14 +456,21 @@ Set `MCP_HTTP_WEB_UI=1` with `MCP_TRANSPORT=streamable-http` and open
 `http://127.0.0.1:8000/ui/`. The embedded app displays diagnostics and project
 measurements, provides maintenance controls and generates local service and
 client configuration snippets. The app uses sessionless MCP on the same origin.
-It asks for a configured bearer token and holds it only in page memory.
+It asks for a bearer token after HTTP 401 and holds it only in page memory.
+The overview shows server condition and project discovery. Project status combines
+measurements and maintenance actions. Remove expired entries prunes only expired
+or inactive cache entries. Usage monitoring requires confirmation when enabled.
+Use Ctrl/Cmd+K to navigate or run actions. The theme preference is the only value
+persisted in local storage. Polling pauses in hidden tabs and can be paused manually.
+The app keeps the last snapshot on connection loss and uses cached discovery
+between full scans.
 Setup values are processed locally in the browser. The generated Compose
 configuration admits its internal health check independently of the published
 port. For HTTP port 80, browser-origin allowlists use the normalized origins
 `http://localhost` and `http://127.0.0.1` without a port suffix; the enabled
 web app also accepts these origins when the server uses its default allowlist.
 
-The Browse section offers project-scoped stored
+The Cache, Wiki and Tools pages offer project-scoped stored
 and in-memory cache entries, wiki search in this project or across admitted
 projects, and MCP tool parameters and resources. Entries and source excerpts
 open on demand as bounded plain text. Cache browsing redacts values and leaves
@@ -471,6 +478,24 @@ cache hit counters, expiry and eviction order untouched. File cache entries
 expose only repository-relative paths and sizes. `state_browser` defaults to
 `state_source="stored"`; select `state_source="memory"` to inspect live caches.
 List responses flag omitted entries with `truncated`.
+
+The React and TypeScript frontend uses Vite, Tailwind CSS, React Aria Components,
+and TanStack Query. Rust embeds the committed `src/contextd/web/dist/` files, so
+building the binary requires no Node.js. To rebuild after frontend changes, use
+Node.js 22 and run the locked npm workflow:
+
+```bash
+cd src/contextd/web
+npm ci --no-audit --no-fund
+npm run lint
+npm test
+npm run build
+```
+
+Commit the regenerated `dist/` with the sources. The build includes runtime
+third-party licence texts and local IBM Plex fonts. The lockfile fixes the npm
+supply chain. The network setup option requires the same public HTTPS origin and
+HTTPS authorization server metadata as the server. Direct HTTP is unencrypted.
 
 For a remote installation bound to loopback, forward the server port through SSH:
 

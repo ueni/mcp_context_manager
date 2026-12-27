@@ -586,7 +586,8 @@ def smoke_http(binary: Path, legacy_schemas: dict[str, Any]) -> None:
         for path, content_type in (
             ("/ui/", "text/html"),
             ("/ui/app.js", "text/javascript"),
-            ("/ui/style.css", "text/css"),
+            ("/ui/theme.js", "text/javascript"),
+            ("/ui/index.css", "text/css"),
         ):
             status, headers, body = raw_rest(port, "GET", path, headers=origin)
             assert status == 200 and body

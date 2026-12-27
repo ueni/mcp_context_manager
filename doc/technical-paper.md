@@ -591,7 +591,16 @@ trust boundaries and residual risks. The [wiki validation](wiki-validation.md)
 records reproducible lexical search baselines, with neither an SLA nor a
 measurement of end-to-end retrieval-quality improvement.
 
-The operator Browse views use `context_admin(mode="state_browser")`, wiki
+The React/TypeScript operator shell uses hash navigation, React Aria dialogs and
+list selection, and TanStack Query snapshots keyed by project. It uses cached
+project discovery between explicit scans and at most one full overview scan per
+minute. Project index and cache calls complete before measurement reporting.
+The Vite build commits stable assets and runtime licence texts in
+`src/contextd/web/dist/`, with local IBM Plex fonts and no source maps. Rebuild
+with `npm ci --no-audit --no-fund`, `npm run lint`, `npm test`, and `npm run build`
+from `src/contextd/web/`. The npm lockfile pins the dependency tree.
+
+The operator Cache, Wiki and Tools views use `context_admin(mode="state_browser")`, wiki
 search/get and reference resolution, and MCP tool/resource catalogues. The
 stable additive `state_source` enum selects `stored` (default) or `memory`
 (lookup, Git diff and file metadata). `state_prefix` and `state_key` select
