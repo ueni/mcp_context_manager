@@ -86,7 +86,7 @@ CRITICAL_MATRIX_KEYS = {
     "latency.context_pack.index_refresh_avg_ms",
     "latency.context_admin.warmup.avg_elapsed_ms",
 }
-EXPECTED_SERVER_VERSION = "2.0.0-rc.1"
+EXPECTED_SERVER_VERSION = "2.0.0"
 EXPECTED_SERVER_VERSION = (
     os.environ.get("MCP_EXPECTED_SERVER_VERSION", "").strip() or EXPECTED_SERVER_VERSION
 )

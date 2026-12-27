@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "context-core"
-version = "2.0.0-rc.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "context-index",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "context-index"
-version = "2.0.0-rc.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "notify",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "context-store"
-version = "2.0.0-rc.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "heed",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "context-testkit"
-version = "2.0.0-rc.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "context-core",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "contextd"
-version = "2.0.0-rc.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2716,7 +2716,7 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
 name = "xtask"
-version = "2.0.0-rc.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "serde_json",
