@@ -1,9 +1,9 @@
 import type { Payload } from "./api";
 export function number(value: unknown) {
-  return typeof value === "number" ? value.toLocaleString("en") : "Unavailable";
+  return typeof value === "number" ? value.toLocaleString("en") : "–";
 }
 export function size(value: unknown) {
-  if (typeof value !== "number") return "Unavailable";
+  if (typeof value !== "number") return "–";
   const unit = Math.min(
     3,
     Math.max(0, Math.floor(Math.log10(Math.max(1, value)) / 3)),
@@ -28,7 +28,7 @@ export function measurement(check: Payload) {
     )[check.status] ?? "Unavailable";
   const value =
     check.current == null
-      ? "Unavailable"
+      ? "–"
       : check.unit === "ratio"
         ? `${Math.round(check.current * 100)}%`
         : check.unit === "factor"

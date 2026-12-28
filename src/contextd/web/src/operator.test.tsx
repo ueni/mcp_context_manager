@@ -80,14 +80,13 @@ function mock(args: Record<string, any>) {
   if (args.mode === "cache_prune") return { lookup_removed: 3 };
   return {};
 }
-function mount(hash = "#overview/default") {
+function mount(
+  hash = "#overview/default",
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   history.replaceState(null, "", hash);
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <App />
     </QueryClientProvider>,
   );
@@ -380,7 +379,7 @@ it("formats every measurement label, unit, status, and missing value", () => {
         expect(measurement({ key, unit, current: missing, status })).toEqual({
           label,
           state,
-          value: "Unavailable",
+          value: "–",
         });
     }
   }
@@ -410,13 +409,13 @@ it("formats every watcher state and size boundary", () => {
     [2303402, "2.3 MB"],
     [1000000000, "1 GB"],
     [1500000000, "1.5 GB"],
-    [null, "Unavailable"],
-    [undefined, "Unavailable"],
+    [null, "–"],
+    [undefined, "–"],
   ])
     expect(size(bytes)).toBe(wording);
   expect(number(1234)).toBe("1,234");
-  expect(number(null)).toBe("Unavailable");
-  expect(number(undefined)).toBe("Unavailable");
+  expect(number(null)).toBe("–");
+  expect(number(undefined)).toBe("–");
   for (const [ms, wording] of [
     [0, "0 s"],
     [59000, "59 s"],
@@ -870,9 +869,9 @@ it("shows wiki refresh failures and distinguishes matching titles by owner and f
   const options = within(
     screen.getByRole("listbox", { name: "wiki entries" }),
   ).getAllByRole("option");
-  expect(options[0].textContent).toContain("Project: a · Freshness: current");
+  expect(options[0].textContent).toContain(hostile + " · Current");
   expect(options[1].textContent).toContain(
-    "Project: b · Freshness: historical",
+    "Beta · Historical",
   );
 });
 
@@ -1121,4 +1120,254 @@ it("emits canonical metadata URLs for normalized dot segments", () => {
       }),
     ).toThrow();
   }
+});
+
+it("issue 68: displays compact commit sections with readable metadata and a full reader", async () => {
+  const commit = "0322b10" + "a".repeat(33);
+  const raw = commit + "\nShared title\n\nExplain the change.\n src/file | 12 ++++\n image.png | Bin 0 -> 24 bytes\n 1 file changed, 12 insertions(+)\ndiff --git a/file b/file\n+Changed code";
+  const result = (line: number, status: string) => ({
+    page_id: "section-" + line,
+    project_id: "b",
+    title: "Shared title",
+    source_kind: "git",
+    source_status: status,
+    summary: raw,
+    sources: [{ commit }],
+    reference: { kind: "wiki_source", source_id: "git-" + commit, project_id: "b", start_line: line, end_line: line + 10 },
+  });
+  handler = (args) => args.mode === "wiki_search"
+    ? { results: [result(1, "historical"), result(12, "inapplicable")] }
+    : args.reference
+      ? {
+          schema: "agent_wiki.source.v1",
+          status: "resolved",
+          source: {
+            source_id: "git-" + commit,
+            kind: "git",
+            title: "Shared title",
+            commit,
+            freshness: "historical",
+          },
+          excerpt: raw,
+          truncated: false,
+          reference: args.reference,
+          prompt_injection_signals: { detected: false },
+        }
+      : mock(args);
+  mount("#wiki/a");
+  const list = await screen.findByRole("listbox", { name: "wiki entries" });
+  const rows = within(list).getAllByRole("option");
+  expect(rows).toHaveLength(2);
+  expect(rows[0].textContent).toContain("Commit 0322b10 · Lines 1–11");
+  expect(rows[1].textContent).toContain("Commit 0322b10 · Lines 12–22");
+  expect(rows[0].textContent).toContain("Beta · Historical");
+  expect(rows[1].textContent).toContain("Beta");
+  expect(rows[1].textContent).not.toContain("inapplicable");
+  for (const row of rows) {
+    expect(row.textContent).not.toContain(commit);
+    expect(row.textContent).not.toContain("file changed");
+    expect(row.textContent).not.toContain("Bin 0");
+    expect(row.textContent).not.toContain("diff --git");
+    expect(row.querySelector(".wiki-excerpt")?.textContent).toContain("Explain the change.");
+  }
+  expect(readFileSync("src/style.css", "utf8")).toContain("-webkit-line-clamp: 2");
+  await userEvent.click(rows[0]);
+  await screen.findByText((_, element) => element?.tagName === "PRE" && element.textContent === raw);
+  expect(screen.getAllByText("Beta · Historical")).toHaveLength(2);
+});
+
+it("issue 68: displays missing status measurements and omits unreported cache sizes", async () => {
+  handler = (args) => args.mode === "cache_stats"
+    ? { namespaces: { symbols: { entries: 1441 }, file: { entries: 1, bytes: 0 } } }
+    : args.mode === "measurement_report"
+      ? { ...mock(args), matrix: { checks: [{ key: "quality.noise_ratio", status: "insufficient" }] } }
+      : mock(args);
+  mount("#project/a");
+  const check = await screen.findByRole("row", { name: /Unneeded results/ });
+  expect(within(check).getByText("–")).toBeTruthy();
+  expect(within(check).getByText("Not enough data")).toBeTruthy();
+  expect(screen.getByText("Symbols · 1,441 entries")).toBeTruthy();
+  expect(screen.getByText("Files · 1 entries · 0 B")).toBeTruthy();
+});
+
+it("issue 68: uses certain default names and distinguishes identical folder names", async () => {
+  const entries = [
+    { project_id: "project-11111111", name: "Shared folder", state: { state_key: "rust-v2" } },
+    { project_id: "project-22222222", name: "Shared folder" },
+  ];
+  handler = (args) => ["projects", "cached_projects", "active_projects"].includes(args.mode)
+    ? { projects: entries, count: entries.length } : mock(args);
+  mount();
+  expect(await screen.findByRole("link", { name: "Shared folder (11111111)" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Shared folder (22222222)" })).toBeTruthy();
+  expect(screen.queryByText("Configured default repository")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: /Switch project/ }));
+  expect(screen.getByRole("menuitem", { name: "Shared folder (11111111)" })).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: "Shared folder (22222222)" })).toBeTruthy();
+});
+
+it("issue 68: marks a vanished cache row and removes its lifetime from the reader", async () => {
+  let found = false;
+  let failList = false;
+  handler = (args) => {
+    if (args.mode !== "state_browser") return mock(args);
+    if (args.state_key)
+      return args.state_key === "vanished" && !found
+        ? { found: false }
+        : { found: true, expired: false, value: { text: "Available" } };
+    if (failList) throw Error("List unavailable");
+    return {
+      rows: [
+        { key: "vanished", type: "lookup", age_ms: 1000, remaining_ms: 60000 },
+        { key: "other", type: "lookup" },
+      ],
+    };
+  };
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+    matches: query === "(max-width: 860px)",
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  })));
+  mount("#cache/a");
+  const row = () => screen.getByRole("option", { name: /vanished/ });
+  await screen.findByRole("option", { name: /vanished/ });
+  expect(row().textContent).toContain("Expires in 1 min");
+  await userEvent.click(row());
+  await screen.findByText("Entry expired or no longer cached.");
+  expect(row().textContent).toContain("Gone");
+  expect(screen.queryByText(/Expires in|1 s ago/)).toBeNull();
+
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  await screen.findByText("Select an entry to read it.");
+  expect(row().textContent).toContain("Gone");
+  expect(row().textContent).not.toContain("Expires in");
+  await userEvent.click(screen.getByRole("option", { name: /other/ }));
+  await screen.findByRole("heading", { name: "other" });
+  expect(row().textContent).toContain("Gone");
+
+  // A later successful lookup clears the marker even without a list refresh.
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  found = true;
+  await userEvent.click(row());
+  await screen.findByRole("heading", { name: "vanished" });
+  await waitFor(() => expect(row().textContent).not.toContain("Gone"));
+
+  // Mark it missing again, then refresh the list.
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  found = false;
+  await userEvent.click(row());
+  await screen.findByText("Entry expired or no longer cached.");
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  expect(row().textContent).toContain("Gone");
+  failList = true;
+  await userEvent.click(screen.getByRole("button", { name: "Load entries" }));
+  await screen.findByText("Showing last known entries.");
+  expect(row().textContent).toContain("Gone");
+  failList = false;
+  await userEvent.click(screen.getByRole("button", { name: "Load entries" }));
+  await waitFor(() => expect(row().textContent).toContain("Expires in 1 min"));
+  expect(row().textContent).not.toContain("Gone");
+
+  // Missing keys from stored entries do not mark in-memory entries as gone.
+  await userEvent.click(row());
+  await screen.findByText("Entry expired or no longer cached.");
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  fireEvent.change(screen.getByLabelText("Cache"), { target: { value: "memory" } });
+  await waitFor(() => expect(row().textContent).toContain("Expires in 1 min"));
+  expect(row().textContent).not.toContain("Gone");
+});
+
+it("issue 68: preserves Gone markers when older prefix requests finish late", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const result = {
+    rows: [{ key: "lookup:vanished", type: "lookup", remaining_ms: 60000 }],
+  };
+  let finishObsolete: (value: typeof result) => void = () => {};
+  let finishRefresh: (value: typeof result) => void = () => {};
+  let delayRefresh = false;
+  handler = (args) => {
+    if (args.mode !== "state_browser") return mock(args);
+    if (args.state_key) return { found: false };
+    if (args.state_prefix === "lookup")
+      return new Promise<typeof result>((resolve) => { finishObsolete = resolve; });
+    if (args.state_prefix === "lookup:vanished" && delayRefresh)
+      return new Promise<typeof result>((resolve) => { finishRefresh = resolve; });
+    return result;
+  };
+  mount("#cache/a", client);
+  const row = () => screen.getByRole("option", { name: /lookup:vanished/ });
+  await screen.findByRole("option", { name: /lookup:vanished/ });
+  const prefix = screen.getByLabelText("Type/key prefix");
+  fireEvent.change(prefix, { target: { value: "lookup" } });
+  await waitFor(() => expect(calls.some((c) => c.state_prefix === "lookup")).toBe(true));
+  fireEvent.change(prefix, { target: { value: "lookup:vanished" } });
+  await screen.findByRole("option", { name: /lookup:vanished/ });
+  const currentList = ["browse", "cache", "a", "stored", "lookup:vanished", "selected_project", ""];
+  const obsoleteList = ["browse", "cache", "a", "stored", "lookup", "selected_project", ""];
+
+  // A refresh of even the current prefix may have started before the lookup.
+  delayRefresh = true;
+  await userEvent.click(screen.getByRole("button", { name: "Load entries" }));
+  await waitFor(() => expect(client.getQueryState(currentList)?.fetchStatus).toBe("fetching"));
+  await userEvent.click(row());
+  await screen.findByText("Entry expired or no longer cached.");
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  expect(row().textContent).toContain("Gone");
+
+  await act(async () => { finishObsolete(result); });
+  await waitFor(() => expect(client.getQueryData(obsoleteList)).toEqual(result));
+  expect(row().textContent).toContain("Gone");
+  expect(row().textContent).not.toContain("Expires in");
+
+  await act(async () => { finishRefresh(result); });
+  await waitFor(() => expect(client.getQueryState(currentList)?.fetchStatus).toBe("idle"));
+  expect(row().textContent).toContain("Gone");
+  expect(row().textContent).not.toContain("Expires in");
+
+  // A newer refresh of another prefix still cannot clear the current marker.
+  fireEvent.change(prefix, { target: { value: "lookup" } });
+  await waitFor(() => expect(client.getQueryState(obsoleteList)?.fetchStatus).toBe("fetching"));
+  fireEvent.change(prefix, { target: { value: "lookup:vanished" } });
+  await waitFor(() => expect(client.getQueryState(currentList)?.fetchStatus).toBe("fetching"));
+  await act(async () => { finishObsolete(result); });
+  await waitFor(() => expect(client.getQueryState(obsoleteList)?.fetchStatus).toBe("idle"));
+  expect(row().textContent).toContain("Gone");
+
+  // A response for the current prefix started after the lookup can clear it.
+  await act(async () => { finishRefresh(result); });
+  await waitFor(() => expect(row().textContent).toContain("Expires in 1 min"));
+  expect(row().textContent).not.toContain("Gone");
+});
+
+it("issue 68: falls back to System when browser storage is blocked", async () => {
+  const storage = vi.spyOn(window, "localStorage", "get").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });
+  try {
+    expect(() => window.eval(readFileSync("public/theme.js", "utf8"))).not.toThrow();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    mount();
+    const theme = await screen.findByLabelText("Theme");
+    expect((theme as HTMLSelectElement).value).toBe("system");
+    fireEvent.change(theme, { target: { value: "dark" } });
+    expect((theme as HTMLSelectElement).value).toBe("system");
+  } finally {
+    storage.mockRestore();
+  }
+});
+
+it("issue 68: announces a rejected token and focuses the field", async () => {
+  unauthorized = true;
+  mount();
+  const field = await screen.findByLabelText("Bearer token");
+  expect(screen.queryByText("This token was not accepted")).toBeNull();
+  fireEvent.change(field, { target: { value: "incorrect" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  const alert = await screen.findByText("This token was not accepted");
+  expect(alert.getAttribute("role")).toBe("alert");
+  const retry = screen.getByLabelText("Bearer token");
+  expect(retry.getAttribute("aria-invalid")).toBe("true");
+  expect(retry.getAttribute("aria-describedby")).toBe(alert.id);
+  expect(document.activeElement).toBe(retry);
+  fireEvent.change(retry, { target: { value: "secret" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  await screen.findByText("The server is running and everything looks good");
 });

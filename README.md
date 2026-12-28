@@ -540,8 +540,9 @@ List responses flag omitted entries with `truncated`.
 
 The React and TypeScript frontend uses Vite, Tailwind CSS, React Aria Components,
 and TanStack Query. Rust embeds the committed `src/contextd/web/dist/` files, so
-building the binary requires no Node.js. To rebuild after frontend changes, use
-Node.js 22 and run the locked npm workflow:
+a plain Cargo build requires no Node.js. CMake release builds require npm on
+the host. To rebuild after frontend changes, use Node.js 22 and run the locked
+npm workflow:
 
 ```bash
 cd src/contextd/web

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListBox, ListBoxItem } from "react-aria-components";
 import {
   Api,
@@ -7,11 +7,20 @@ import {
   expired,
   selector,
   type Payload,
+  type Project,
 } from "./api";
 import { size, duration } from "./format";
 const limit = 100;
-function cacheSummary(row: Payload, authoritativeExpiry?: boolean) {
-  const parts = [row.type ?? row.namespace ?? row.schema, size(row.size_chars)];
+type MissingCacheEntry = { key: string; observedAt: number };
+let missingObservation = 0;
+function cacheSummary(
+  row: Payload,
+  authoritativeExpiry?: boolean,
+  gone = false,
+) {
+  const parts = [row.type ?? row.namespace ?? row.schema];
+  if (gone) return [...parts, "Gone"].filter(Boolean).join(" · ");
+  if (typeof row.size_chars === "number") parts.push(size(row.size_chars));
   if (row.type !== "file") {
     if (row.age_ms != null) parts.push(`${duration(row.age_ms)} ago`);
     else if (row.updated_at ?? row.created_at)
@@ -24,6 +33,55 @@ function cacheSummary(row: Payload, authoritativeExpiry?: boolean) {
     else if (row.expires_at) parts.push(`Expires ${row.expires_at}`);
   }
   return parts.filter(Boolean).join(" · ");
+}
+function wikiFreshness(status: string) {
+  return ({
+    current: "Current",
+    historical: "Historical",
+    unverified: "Unverified",
+    stale_or_unverified: "Out of date or unverified",
+    superseded: "Superseded",
+    archived: "Archived",
+  } as Record<string, string>)[status];
+}
+function wikiMetadata(row: Payload, projects: Project[]) {
+  const id = row.project_id ?? row.reference?.project_id;
+  return [
+    projects.find((p) => p.project_id === id)?.name ?? id,
+    wikiFreshness(row.source_status ?? row.source?.freshness ?? row.status),
+  ].filter(Boolean).join(" · ");
+}
+function wikiSection(row: Payload) {
+  const ref = row.reference;
+  if (ref?.kind !== "wiki_source") return undefined;
+  const commit = row.sources?.[0]?.commit ?? row.applicability?.commit;
+  const source = commit ? `Commit ${commit.slice(0, 7)}` : undefined;
+  const range = ref.start_line != null
+    ? `Lines ${ref.start_line}–${ref.end_line ?? ref.start_line}`
+    : undefined;
+  const offset = ref.start_line === ref.end_line && ref.start_byte != null
+    ? `Byte ${ref.start_byte}`
+    : undefined;
+  return [source, range, offset].filter(Boolean).join(" · ");
+}
+function wikiExcerpt(row: Payload) {
+  const summary = String(row.summary ?? row.description ?? "");
+  if (row.source_kind !== "git") return summary;
+  // Git source excerpts contain the original show header, stats and patch.
+  // Keep the commit message, or plain changed text from a later section.
+  const metadata =
+    /^(?:[a-f0-9]{40,64}$|diff --git |index |--- |\+\+\+ |@@|\\ No newline|(?:new|deleted) file mode|old mode|new mode|Binary files)/;
+  const statistics =
+    /^\s*(?:.*\s\|\s+(?:\d+|Bin\b)|\d+ files? changed|create mode |delete mode |mode change )/;
+  return summary.split("\n")
+    .filter(
+      (line) => !metadata.test(line.trim()) &&
+        !statistics.test(line) &&
+        line.trim() !== row.title,
+    )
+    .map((line) => line.replace(/^[+ -]/, "").trim())
+    .filter(Boolean)
+    .join(" ");
 }
 function Raw({ value }: { value: unknown }) {
   const content =
@@ -90,8 +148,10 @@ function parameterRows(
 function WikiPage({
   result,
   resolve,
+  projects,
 }: {
   result: Payload;
+  projects: Project[];
   resolve: (reference: Payload) => void;
 }) {
   const page = result.page ?? result.content ?? result;
@@ -106,10 +166,7 @@ function WikiPage({
         </p>
       )}
       <h2>{page.title ?? result.source?.title ?? "Wiki detail"}</h2>
-      <p>
-        {result.project_id ?? page.project_id ?? result.reference?.project_id} ·{" "}
-        {result.source_status ?? result.status}
-      </p>
+      <p>{wikiMetadata({ ...page, ...result }, projects)}</p>
       {result.excerpt !== undefined ? (
         <>
           <Raw value={result.excerpt} />
@@ -200,7 +257,9 @@ export function Browser({
   onEntry,
   onAuth,
   polling,
+  projects,
 }: {
+  projects: Project[];
   page: "cache" | "wiki" | "tools";
   api: Api;
   id: string;
@@ -210,6 +269,7 @@ export function Browser({
   onAuth: () => void;
   polling: number | false;
 }) {
+  const client = useQueryClient();
   let selection: Payload = {};
   try {
     const decoded = JSON.parse(entry);
@@ -238,6 +298,14 @@ export function Browser({
   const readerRef = useRef<HTMLDivElement>(null);
   const priorEntry = useRef(entry);
   const args = selector(id);
+  const missingCacheScope = ["missing-cache-keys", id, source];
+  const missingCacheKey = [...missingCacheScope, prefix];
+  const missingCache = useQuery<MissingCacheEntry[]>({
+    queryKey: missingCacheKey,
+    queryFn: skipToken,
+    enabled: false,
+    initialData: [],
+  });
   const list = useQuery<Payload>({
     queryKey: ["browse", page, id, source, prefix, scope, search],
     retry: false,
@@ -245,26 +313,38 @@ export function Browser({
     refetchOnReconnect: Boolean(polling),
     refetchInterval: (query) =>
       query.state.status === "error" ? polling : false,
-    queryFn: async () =>
-      page === "cache"
-        ? api.admin("state_browser", {
+    queryFn: async (context) => {
+      if (page === "cache") {
+        const observedBeforeRequest = missingObservation;
+        const result = await api.admin("state_browser", {
+          ...args,
+          state_source: source,
+          state_prefix: prefix,
+          max_entries: limit,
+        });
+        // This response refreshes only its own prefix and cannot invalidate
+        // missing observations made after the request started.
+        if (!context.signal.aborted)
+          client.setQueryData<MissingCacheEntry[]>(
+            missingCacheKey,
+            (missing = []) =>
+              missing.filter((item) => item.observedAt > observedBeforeRequest),
+          );
+        return result;
+      }
+      return page === "wiki"
+        ? api.tool("context_lookup", {
             ...args,
-            state_source: source,
-            state_prefix: prefix,
-            max_entries: limit,
+            mode: "wiki_search",
+            wiki_scope: scope,
+            query: search,
+            max_results: limit,
           })
-        : page === "wiki"
-          ? api.tool("context_lookup", {
-              ...args,
-              mode: "wiki_search",
-              wiki_scope: scope,
-              query: search,
-              max_results: limit,
-            })
-          : {
-              tools: await api.mcp("tools/list"),
-              resources: await api.mcp("resources/list"),
-            },
+        : {
+            tools: await api.mcp("tools/list"),
+            resources: await api.mcp("resources/list"),
+          };
+    },
   });
   const wikiStatus = useQuery({
     queryKey: ["wiki-status", id],
@@ -314,7 +394,7 @@ export function Browser({
   const { citation, ...baseSelection } = selection;
   const selectedKey = entry ? JSON.stringify(baseSelection) : "";
   const selected = rows.find((r) => key(r) === selectedKey);
-  const detail = useQuery({
+  const detail = useQuery<Payload>({
     queryKey: ["reader", page, id, source, entry],
     enabled: Boolean(
       entry && (page !== "tools" || selected || selection.kind === "resource"),
@@ -324,13 +404,35 @@ export function Browser({
     refetchOnReconnect: Boolean(polling),
     refetchInterval: (query) =>
       query.state.status === "error" ? polling : false,
-    queryFn: () => {
-      if (page === "cache")
-        return api.admin("state_browser", {
+    queryFn: async (context) => {
+      if (page === "cache") {
+        const result = await api.admin("state_browser", {
           ...args,
           state_source: source,
           state_key: selection.key,
         });
+        // Retain missing entries independently of the selected reader and the
+        // list request's success or failure.
+        if (
+          !context.signal.aborted &&
+          typeof result.found === "boolean" &&
+          typeof selection.key === "string"
+        ) {
+          const observedAt = ++missingObservation;
+          client.setQueriesData<MissingCacheEntry[]>(
+            { queryKey: missingCacheScope },
+            (missing = []) => {
+              const remaining = missing.filter(
+                (item) => item.key !== selection.key,
+              );
+              return result.found
+                ? remaining
+                : [...remaining, { key: selection.key, observedAt }];
+            },
+          );
+        }
+        return result;
+      }
       if (page === "wiki") {
         const ref =
           citation ??
@@ -374,6 +476,7 @@ export function Browser({
   }, [entry]);
   const selectedExpiry =
     typeof detail.data?.expired === "boolean" ? detail.data.expired : undefined;
+  const selectedGone = page === "cache" && detail.data?.found === false;
   const select = (
     value: string,
     mode: string | undefined = page === "cache"
@@ -520,19 +623,20 @@ export function Browser({
                     textValue={String(r.title ?? r.name ?? r.key ?? r.page_id)}
                   >
                     <b>{r.title ?? r.name ?? r.key ?? r.page_id}</b>
-                    <small>
+                    <small className={page === "wiki" ? "wiki-excerpt" : undefined}>
                       {page === "cache"
                         ? cacheSummary(
                             r,
                             selectedKey === key(r) ? selectedExpiry : undefined,
+                            missingCache.data?.some((item) => item.key === r.key),
                           )
-                        : (r.description ?? r.summary)}
+                        : page === "wiki" ? wikiExcerpt(r) : r.description}
                     </small>
                     {page === "wiki" && (
-                      <small>
-                        Project: {r.project_id ?? "Unavailable"} · Freshness:{" "}
-                        {r.source_status ?? "Unavailable"}
-                      </small>
+                      <>
+                        {wikiSection(r) && <small>{wikiSection(r)}</small>}
+                        <small>{wikiMetadata(r, projects)}</small>
+                      </>
                     )}
                     {page === "cache" && r.preview && (
                       <small>{String(r.preview).slice(0, 200)}</small>
@@ -570,7 +674,7 @@ export function Browser({
                   <h2>{selection.key}</h2>
                   {selected && (
                     <p className="mute">
-                      {cacheSummary(selected, selectedExpiry)}
+                      {cacheSummary(selected, selectedExpiry, selectedGone)}
                     </p>
                   )}
                   {!detail.data.found ? (
@@ -591,6 +695,7 @@ export function Browser({
                   )}
                   <WikiPage
                     result={detail.data}
+                    projects={projects}
                     resolve={(reference) =>
                       select(
                         JSON.stringify({
