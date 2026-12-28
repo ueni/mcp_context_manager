@@ -318,6 +318,9 @@ def main():
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.service", args.service):
         raise SystemExit("invalid service name")
     args.state_dir.mkdir(parents=True, exist_ok=True)
+    if args.command == "remove" and not args.bin_dir.exists():
+        configure(args)
+        return
     with (args.bin_dir / "context_update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.command in ("install", "remove"):

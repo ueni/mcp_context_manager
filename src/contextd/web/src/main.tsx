@@ -300,14 +300,18 @@ export function App() {
     ...activeProjects.filter(
       (p) => !catalogProjects.some((known) => known.project_id === p.project_id),
     ),
-  ].map((p, _, all) => ({
-    ...p,
-    name: all.some(
+  ].map((p, _, all) => {
+    const peers = all.filter(
       (other) => other.project_id !== p.project_id && other.name === p.name,
+    );
+    if (!peers.length) return p;
+    let length = 8;
+    while (
+      peers.some((other) => other.project_id.slice(-length) === p.project_id.slice(-length))
     )
-      ? `${p.name} (${p.project_id.slice(-8)})`
-      : p.name,
-  }));
+      length++;
+    return { ...p, name: `${p.name} (${p.project_id.slice(-length)})` };
+  });
   const defaultName =
     namedProjects.find((p) => p.project_id === defaultProject?.project_id)
       ?.name ?? "Configured default repository";
