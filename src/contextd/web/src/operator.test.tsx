@@ -80,14 +80,13 @@ function mock(args: Record<string, any>) {
   if (args.mode === "cache_prune") return { lookup_removed: 3 };
   return {};
 }
-function mount(hash = "#overview/default") {
+function mount(
+  hash = "#overview/default",
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   history.replaceState(null, "", hash);
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <App />
     </QueryClientProvider>,
   );
@@ -1274,6 +1273,68 @@ it("issue 68: marks a vanished cache row and removes its lifetime from the reade
   await screen.findByText("Entry expired or no longer cached.");
   await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
   fireEvent.change(screen.getByLabelText("Cache"), { target: { value: "memory" } });
+  await waitFor(() => expect(row().textContent).toContain("Expires in 1 min"));
+  expect(row().textContent).not.toContain("Gone");
+});
+
+it("issue 68: preserves Gone markers when older prefix requests finish late", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const result = {
+    rows: [{ key: "lookup:vanished", type: "lookup", remaining_ms: 60000 }],
+  };
+  let finishObsolete: (value: typeof result) => void = () => {};
+  let finishRefresh: (value: typeof result) => void = () => {};
+  let delayRefresh = false;
+  handler = (args) => {
+    if (args.mode !== "state_browser") return mock(args);
+    if (args.state_key) return { found: false };
+    if (args.state_prefix === "lookup")
+      return new Promise<typeof result>((resolve) => { finishObsolete = resolve; });
+    if (args.state_prefix === "lookup:vanished" && delayRefresh)
+      return new Promise<typeof result>((resolve) => { finishRefresh = resolve; });
+    return result;
+  };
+  mount("#cache/a", client);
+  const row = () => screen.getByRole("option", { name: /lookup:vanished/ });
+  await screen.findByRole("option", { name: /lookup:vanished/ });
+  const prefix = screen.getByLabelText("Type/key prefix");
+  fireEvent.change(prefix, { target: { value: "lookup" } });
+  await waitFor(() => expect(calls.some((c) => c.state_prefix === "lookup")).toBe(true));
+  fireEvent.change(prefix, { target: { value: "lookup:vanished" } });
+  await screen.findByRole("option", { name: /lookup:vanished/ });
+  const currentList = ["browse", "cache", "a", "stored", "lookup:vanished", "selected_project", ""];
+  const obsoleteList = ["browse", "cache", "a", "stored", "lookup", "selected_project", ""];
+
+  // A refresh of even the current prefix may have started before the lookup.
+  delayRefresh = true;
+  await userEvent.click(screen.getByRole("button", { name: "Load entries" }));
+  await waitFor(() => expect(client.getQueryState(currentList)?.fetchStatus).toBe("fetching"));
+  await userEvent.click(row());
+  await screen.findByText("Entry expired or no longer cached.");
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  expect(row().textContent).toContain("Gone");
+
+  await act(async () => { finishObsolete(result); });
+  await waitFor(() => expect(client.getQueryData(obsoleteList)).toEqual(result));
+  expect(row().textContent).toContain("Gone");
+  expect(row().textContent).not.toContain("Expires in");
+
+  await act(async () => { finishRefresh(result); });
+  await waitFor(() => expect(client.getQueryState(currentList)?.fetchStatus).toBe("idle"));
+  expect(row().textContent).toContain("Gone");
+  expect(row().textContent).not.toContain("Expires in");
+
+  // A newer refresh of another prefix still cannot clear the current marker.
+  fireEvent.change(prefix, { target: { value: "lookup" } });
+  await waitFor(() => expect(client.getQueryState(obsoleteList)?.fetchStatus).toBe("fetching"));
+  fireEvent.change(prefix, { target: { value: "lookup:vanished" } });
+  await waitFor(() => expect(client.getQueryState(currentList)?.fetchStatus).toBe("fetching"));
+  await act(async () => { finishObsolete(result); });
+  await waitFor(() => expect(client.getQueryState(obsoleteList)?.fetchStatus).toBe("idle"));
+  expect(row().textContent).toContain("Gone");
+
+  // A response for the current prefix started after the lookup can clear it.
+  await act(async () => { finishRefresh(result); });
   await waitFor(() => expect(row().textContent).toContain("Expires in 1 min"));
   expect(row().textContent).not.toContain("Gone");
 });

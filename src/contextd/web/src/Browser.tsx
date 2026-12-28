@@ -11,6 +11,8 @@ import {
 } from "./api";
 import { size, duration } from "./format";
 const limit = 100;
+type MissingCacheEntry = { key: string; observedAt: number };
+let missingObservation = 0;
 function cacheSummary(
   row: Payload,
   authoritativeExpiry?: boolean,
@@ -296,8 +298,9 @@ export function Browser({
   const readerRef = useRef<HTMLDivElement>(null);
   const priorEntry = useRef(entry);
   const args = selector(id);
-  const missingCacheKey = ["missing-cache-keys", id, source];
-  const missingCache = useQuery<string[]>({
+  const missingCacheScope = ["missing-cache-keys", id, source];
+  const missingCacheKey = [...missingCacheScope, prefix];
+  const missingCache = useQuery<MissingCacheEntry[]>({
     queryKey: missingCacheKey,
     queryFn: skipToken,
     enabled: false,
@@ -310,15 +313,23 @@ export function Browser({
     refetchOnReconnect: Boolean(polling),
     refetchInterval: (query) =>
       query.state.status === "error" ? polling : false,
-    queryFn: async () => {
+    queryFn: async (context) => {
       if (page === "cache") {
+        const observedBeforeRequest = missingObservation;
         const result = await api.admin("state_browser", {
           ...args,
           state_source: source,
           state_prefix: prefix,
           max_entries: limit,
         });
-        client.setQueryData(missingCacheKey, []);
+        // This response refreshes only its own prefix and cannot invalidate
+        // missing observations made after the request started.
+        if (!context.signal.aborted)
+          client.setQueryData<MissingCacheEntry[]>(
+            missingCacheKey,
+            (missing = []) =>
+              missing.filter((item) => item.observedAt > observedBeforeRequest),
+          );
         return result;
       }
       return page === "wiki"
@@ -383,7 +394,7 @@ export function Browser({
   const { citation, ...baseSelection } = selection;
   const selectedKey = entry ? JSON.stringify(baseSelection) : "";
   const selected = rows.find((r) => key(r) === selectedKey);
-  const detail = useQuery({
+  const detail = useQuery<Payload>({
     queryKey: ["reader", page, id, source, entry],
     enabled: Boolean(
       entry && (page !== "tools" || selected || selection.kind === "resource"),
@@ -393,7 +404,7 @@ export function Browser({
     refetchOnReconnect: Boolean(polling),
     refetchInterval: (query) =>
       query.state.status === "error" ? polling : false,
-    queryFn: async () => {
+    queryFn: async (context) => {
       if (page === "cache") {
         const result = await api.admin("state_browser", {
           ...args,
@@ -403,14 +414,23 @@ export function Browser({
         // Retain missing entries independently of the selected reader and the
         // list request's success or failure.
         if (
+          !context.signal.aborted &&
           typeof result.found === "boolean" &&
           typeof selection.key === "string"
-        )
-          client.setQueryData<string[]>(missingCacheKey, (missing = []) =>
-            result.found
-              ? missing.filter((key) => key !== selection.key)
-              : [...new Set([...missing, selection.key])],
+        ) {
+          const observedAt = ++missingObservation;
+          client.setQueriesData<MissingCacheEntry[]>(
+            { queryKey: missingCacheScope },
+            (missing = []) => {
+              const remaining = missing.filter(
+                (item) => item.key !== selection.key,
+              );
+              return result.found
+                ? remaining
+                : [...remaining, { key: selection.key, observedAt }];
+            },
           );
+        }
         return result;
       }
       if (page === "wiki") {
@@ -608,7 +628,7 @@ export function Browser({
                         ? cacheSummary(
                             r,
                             selectedKey === key(r) ? selectedExpiry : undefined,
-                            missingCache.data?.includes(r.key),
+                            missingCache.data?.some((item) => item.key === r.key),
                           )
                         : page === "wiki" ? wikiExcerpt(r) : r.description}
                     </small>
