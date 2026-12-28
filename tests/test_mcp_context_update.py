@@ -2,13 +2,16 @@ import hashlib
 import http.server
 import json
 import os
+import shlex
+import shutil
+import subprocess
+import time
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import mcp_context_update as updater
@@ -49,11 +52,19 @@ class UpdateTests(unittest.TestCase):
                 if self.path == "/releases/latest":
                     self.send_response(302)
                     self.send_header("Location", "/releases/tag/v" + test.release_version)
+                    if test.oversized_redirect:
+                        self.send_header("Content-Length", str(updater.LIMIT + 1))
                     self.end_headers()
+                    if test.oversized_redirect:
+                        # The peer advertises a huge redirect body and closes
+                        # before sending it. Following the redirect must not
+                        # attempt to read the body.
+                        self.wfile.write(b"x" * 65536)
                 elif self.path.startswith("/releases/tag/"):
                     self.send_response(200)
                     self.end_headers()
                 elif self.path == "/healthz":
+                    test.health_authorization = self.headers.get("Authorization")
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(json.dumps({"status": "ok", "version": test.healthy_version}).encode())
@@ -65,6 +76,9 @@ class UpdateTests(unittest.TestCase):
                     else:
                         self.path = "/" + self.path.rsplit("/", 1)[-1]
                         super().do_GET()
+                elif self.path.startswith("http://"):
+                    test.proxy_requests.append(self.headers.get("Authorization"))
+                    self.send_error(502)
                 else:
                     self.send_error(404)
 
@@ -72,6 +86,9 @@ class UpdateTests(unittest.TestCase):
                 pass
 
         self.foreign_redirect = False
+        self.oversized_redirect = False
+        self.health_authorization = None
+        self.proxy_requests = []
         self.healthy_version = "2.1.0"
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever)
@@ -81,18 +98,14 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
 
-        class TestRedirect(updater.Redirect):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                if newurl.startswith(test.base + "/"):
-                    return urllib.request.HTTPRedirectHandler.redirect_request(
-                        self, req, fp, code, msg, headers, newurl)
-                return super().redirect_request(req, fp, code, msg, headers, newurl)
+        validate = updater.validate_release_url
 
-        def open_release(url):
-            return urllib.request.build_opener(TestRedirect()).open(url, timeout=2)
+        def validate_release_url(url):
+            if not url.startswith(test.base + "/"):
+                validate(url)
 
         for context in (patch.object(updater, "REPO", self.base),
-                        patch.object(updater, "open_release", side_effect=open_release),
+                        patch.object(updater, "validate_release_url", side_effect=validate_release_url),
                         patch.object(updater, "HEALTH_TIMEOUT", 5)):
             context.start()
             self.addCleanup(context.stop)
@@ -194,6 +207,19 @@ class UpdateTests(unittest.TestCase):
             self.apply()
         self.unchanged()
 
+    def test_oversized_redirect_body_is_not_read(self):
+        self.oversized_redirect = True
+        self.apply()
+        self.assertEqual(self.status()["state"], "updated")
+
+    def test_health_bypasses_proxy_with_bearer_token(self):
+        with patch.dict(os.environ, {"http_proxy": self.base, "HTTP_PROXY": self.base,
+                                     "no_proxy": "", "NO_PROXY": "",
+                                     "MCP_HTTP_BEARER_TOKEN": "test-token"}):
+            self.assertTrue(updater.health(self.args(), "2.1.0"))
+        self.assertEqual(self.health_authorization, "Bearer test-token")
+        self.assertEqual(self.proxy_requests, [])
+
     def test_oversized(self):
         with patch.object(updater, "LIMIT", 1), self.assertRaises(RuntimeError):
             self.apply()
@@ -213,28 +239,140 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.bin / updater.NAME).readlink().name, "mcp-context-manager-2.1.0")
         self.assertEqual((self.bin / updater.TOOL).read_text(), "old tool")
 
+    def test_shared_binary_directory_serializes_different_state_directories(self):
+        older = self.root / "older"
+        shutil.copytree(self.release, older)
+        self.make_release("2.2.0")
+        second_state = self.root / "second-state"
+        alias = self.root / "bin-alias"
+        alias.symlink_to(self.bin, target_is_directory=True)
+        driver = r"""
+import sys
+import time
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import mcp_context_update as updater
+role = sys.argv.pop(1)
+root = Path(sys.argv.pop(1))
+updater.HEALTH_TIMEOUT = 5
+
+def systemctl(*args):
+    with (root / "restarts").open("a") as log:
+        log.write(role + "\n")
+
+updater.systemctl = systemctl
+verify = updater.verify
+if role == "first":
+    def gated_verify(*args):
+        verify(*args)
+        (root / "verified").touch()
+        deadline = time.monotonic() + 30
+        while not (root / "proceed").exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("test gate timed out")
+            time.sleep(0.01)
+    updater.verify = gated_verify
+else:
+    flock = updater.fcntl.flock
+    def observed_flock(fd, operation):
+        try:
+            flock(fd, operation | updater.fcntl.LOCK_NB)
+        except BlockingIOError:
+            (root / "contended").touch()
+            flock(fd, operation)
+        else:
+            (root / "uncontended").touch()
+    updater.fcntl.flock = observed_flock
+updater.main()
+"""
+        processes = []
+
+        def start(role, bin_dir, state_dir, release):
+            process = subprocess.Popen(
+                [sys.executable, "-c", driver, str(Path(updater.__file__).parent),
+                 role, str(self.root), "--bin-dir", str(bin_dir), "--state-dir",
+                 str(state_dir), "--health-url", self.base + "/healthz",
+                 "apply", "--release-dir", str(release)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            processes.append(process)
+            return process
+
+        def wait_for(process, *markers):
+            deadline = time.monotonic() + 15
+            while not any((self.root / marker).exists() for marker in markers):
+                if process.poll() is not None:
+                    self.fail(f"updater exited early: {process.communicate()}")
+                self.assertLess(time.monotonic(), deadline, "updater did not reach test gate")
+                time.sleep(0.01)
+
+        try:
+            first = start("first", self.bin, self.state, self.release)
+            wait_for(first, "verified")
+            second = start("second", alias, second_state, older)
+            wait_for(second, "contended", "uncontended")
+            self.assertTrue((self.root / "contended").exists(),
+                            "another state directory acquired the installation lock")
+            self.assertFalse((second_state / updater.STATUS).exists())
+            (self.root / "proceed").touch()
+            for process in processes:
+                stdout, stderr = process.communicate(timeout=20)
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+            self.assertEqual((self.bin / updater.NAME).readlink().name, "mcp-context-manager-2.2.0")
+            self.assertEqual((self.root / "restarts").read_text().splitlines(), ["first"])
+            second_status = json.loads((second_state / updater.STATUS).read_text())
+            self.assertEqual(second_status["installed"], "2.2.0")
+            self.assertEqual(second_status["state"], "current")
+        finally:
+            (self.root / "proceed").touch()
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+
     def test_units_manual_auto_and_remove(self):
         units = self.root / "config/systemd/user"
-        updater.configure(self.args("install"))
-        self.assertIn("Unit=mcp-context-manager-update-check.service", (units / "mcp-context-manager-update.timer").read_text())
-        self.assertEqual(self.status()["mode"], "manual")
-        updater.configure(self.args("install", "--auto"))
-        self.assertIn("Unit=mcp-context-manager-update.service", (units / "mcp-context-manager-update.timer").read_text())
-        self.assertEqual(self.status()["mode"], "auto")
-        self.assertIn(str(self.state / updater.REQUEST), (units / "mcp-context-manager-update.path").read_text())
-        self.assertIn('"apply"', (units / "mcp-context-manager-update.service").read_text())
-        # PathExists is level-triggered: the oneshot must consume the request
-        # before returning, otherwise systemd starts it again.
-        path_unit = (units / "mcp-context-manager-update.path").read_text()
-        watched = Path(next(line.split("=", 1)[1] for line in path_unit.splitlines()
-                            if line.startswith("PathExists=")))
-        watched.touch()
-        runs = 0
-        while watched.exists() and runs < 2:
-            self.apply()
-            runs += 1
-        self.assertEqual(runs, 1)
-        self.assertFalse(watched.exists())
+        for auto in (False, True):
+            with self.subTest(auto=auto):
+                if auto:
+                    self.make_release("2.2.0")
+                updater.configure(self.args("install", *(["--auto"] if auto else [])))
+                timer = (units / "mcp-context-manager-update.timer").read_text()
+                expected = "mcp-context-manager-update.service" if auto else "mcp-context-manager-update-check.service"
+                self.assertIn("Unit=" + expected + "\n", timer)
+                self.assertIn("OnCalendar=daily", timer)
+                self.assertIn("RandomizedDelaySec=", timer)
+                self.assertEqual(self.status()["mode"], "auto" if auto else "manual")
+                # Resolve the selected oneshot and parse its actual command, just as
+                # systemd would activate it when the watched request appears.
+                path_unit = (units / "mcp-context-manager-update.path").read_text()
+                watched = Path(next(line.split("=", 1)[1] for line in path_unit.splitlines()
+                                    if line.startswith("PathExists=")))
+                self.assertEqual(watched, self.state / updater.REQUEST)
+                service = next(line.split("=", 1)[1] for line in path_unit.splitlines()
+                               if line.startswith("Unit="))
+                exec_start = next(line.split("=", 1)[1] for line in (units / service).read_text().splitlines()
+                                  if line.startswith("ExecStart="))
+                command = shlex.split(exec_start)
+                self.assertEqual(command[:2], ["python3", str(self.bin / updater.TOOL)])
+                for fail in (True, False):
+                    with self.subTest(fail=fail), patch.dict(os.environ, {"COSIGN_FAIL": str(int(fail))}):
+                        watched.touch()
+                        activations = 0
+                        with patch.object(sys, "argv", command[1:]), \
+                                patch.object(updater, "run", wraps=updater.run) as dispatched:
+                            while watched.exists() and activations < 2:
+                                activations += 1
+                                if fail:
+                                    with self.assertRaises(RuntimeError):
+                                        updater.main()
+                                else:
+                                    updater.main()
+                            self.assertEqual(activations, 1)
+                            self.assertEqual([call.args[0].command for call in dispatched.call_args_list],
+                                             ["apply"])
+                        self.assertFalse(watched.exists())
+                        self.assertEqual(self.status()["state"], "failed" if fail else "updated")
         updater.configure(self.args("remove"))
         self.assertFalse(list(units.iterdir()))
         self.assertFalse((self.state / updater.STATUS).exists())

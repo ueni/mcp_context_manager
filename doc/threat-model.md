@@ -28,7 +28,9 @@ and selects manual daily checks or automatic daily installation with
 web app uses the normal Host, Origin and bearer checks to request an update
 by creating an empty file. Diagnostics exposes only bounded validated status.
 The bridge restricts remote release sources and redirects to GitHub,
-requires the exact release workflow certificate identity and GitHub Actions
+closes intermediate redirects without reading their bodies, and bypasses environment
+proxies for health checks. A lock in the resolved binary directory serializes
+updates that share an installation, even with separate state directories. It requires the exact release workflow certificate identity and GitHub Actions
 issuer, and verifies both binary and script hashes even for local release
 files. The server downloads no release files and starts no processes.
 

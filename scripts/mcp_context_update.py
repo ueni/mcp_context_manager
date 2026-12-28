@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 REPO = "https://github.com/ueni/mcp_context_manager"
 IDENTITY = REPO + "/.github/workflows/release.yml@refs/heads/main"
@@ -55,16 +55,33 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Redirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        url = urlsplit(newurl)
-        if (url.scheme != "https" or url.hostname not in HOSTS or
-                url.port not in (None, 443) or url.username or url.password):
-            raise ValueError("foreign redirect")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    # Return redirect responses to the bounded loop without reading their bodies.
+    def http_error_302(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def validate_release_url(value):
+    url = urlsplit(value)
+    if (url.scheme != "https" or url.hostname not in HOSTS or
+            url.port not in (None, 443) or url.username or url.password):
+        raise ValueError("foreign redirect")
 
 
 def open_release(url):
-    return urllib.request.build_opener(Redirect()).open(url, timeout=15)
+    opener = urllib.request.build_opener(Redirect())
+    for _ in range(6):
+        validate_release_url(url)
+        response = opener.open(url, timeout=15)
+        if response.status not in (301, 302, 303, 307, 308):
+            return response
+        with response:
+            location = response.headers.get("Location")
+            if not location:
+                raise ValueError("missing redirect location")
+            url = urljoin(url, location)
+    raise ValueError("too many release redirects")
 
 
 @contextmanager
@@ -143,7 +160,7 @@ def health(args, expected):
             while time.monotonic() < deadline:
                 try:
                     request = urllib.request.Request(args.health_url, headers=headers)
-                    with urllib.request.build_opener(NoRedirect()).open(request, timeout=2) as response:
+                    with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=2) as response:
                         data = json.loads(response.read(8192))
                         if isinstance(data, dict) and data.get("version") == expected and data.get("status") == "ok":
                             return True
@@ -301,7 +318,7 @@ def main():
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.service", args.service):
         raise SystemExit("invalid service name")
     args.state_dir.mkdir(parents=True, exist_ok=True)
-    with (args.state_dir / "context_update.lock").open("a") as lock:
+    with (args.bin_dir / "context_update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.command in ("install", "remove"):
             configure(args)

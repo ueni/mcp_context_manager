@@ -50,6 +50,56 @@ def pdf_fixture(path):
 
 
 class WorkerTests(unittest.TestCase):
+    def wait_for_native_client(self, process, port):
+        last_error = None
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                self.fail("native MCP exited before readiness")
+            try:
+                return worker.MCPClient(f"http://127.0.0.1:{port}/mcp")
+            except Exception as error:
+                last_error = error
+                if process.poll() is not None:
+                    self.fail("native MCP exited before readiness")
+                time.sleep(0.05)
+        self.fail(f"native MCP readiness timed out: {last_error!r}")
+
+    def test_native_readiness_allows_slow_start_and_fails_on_exit(self):
+        elapsed = 0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        process = Mock()
+        process.poll.return_value = None
+        expected = Mock()
+
+        def connect(_url):
+            if elapsed < 45:
+                raise ConnectionRefusedError()
+            return expected
+
+        with patch.object(time, "monotonic", side_effect=lambda: elapsed), \
+                patch.object(time, "sleep", side_effect=sleep), \
+                patch.object(worker, "MCPClient", side_effect=connect) as client:
+            self.assertIs(self.wait_for_native_client(process, 12345), expected)
+            self.assertGreaterEqual(elapsed, 45)
+            elapsed = 0
+            client.side_effect = ConnectionRefusedError()
+            with self.assertRaisesRegex(AssertionError, "readiness timed out"):
+                self.wait_for_native_client(process, 12345)
+            self.assertGreaterEqual(elapsed, 120)
+            self.assertLess(elapsed, 120.1)
+            elapsed = 0
+            process.poll.return_value = 1
+            client.reset_mock()
+            with self.assertRaisesRegex(AssertionError, "exited before readiness"):
+                self.wait_for_native_client(process, 12345)
+            self.assertEqual(elapsed, 0)
+            client.assert_not_called()
+
     @unittest.skipUnless(
         os.environ.get("MCP_WIKI_TEST_BINARY"), "native integration binary not selected"
     )
@@ -86,18 +136,7 @@ class WorkerTests(unittest.TestCase):
                 stderr=subprocess.DEVNULL,
             )
             try:
-                client = None
-                last_error = None
-                for _ in range(100):
-                    try:
-                        client = worker.MCPClient(f"http://127.0.0.1:{port}/mcp")
-                        break
-                    except Exception as error:
-                        last_error = error
-                        if process.poll() is not None:
-                            self.fail("native MCP exited before readiness")
-                        time.sleep(0.05)
-                self.assertIsNotNone(client, repr(last_error))
+                client = self.wait_for_native_client(process, port)
                 # Query the default project without guessing its generated identifier.
                 result = client.rpc(
                     "tools/call",
