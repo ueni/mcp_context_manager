@@ -448,9 +448,12 @@ const fields = {
 for (const reach of ["local", "network"])
   it(`generates all ${reach} setup outputs with escaped paths`, () => {
     const result = setup({ ...fields, reach });
-    expect(Object.keys(result)).toHaveLength(8);
-    expect(result["Manual updates"]).toContain("install");
-    expect(result["Automatic updates"]).toContain("install --auto");
+    expect(Object.keys(result)).toHaveLength(7);
+    const updates = setup({ ...fields, reach, program: "/home/user/my bin/mcp-context-manager" });
+    expect(Object.keys(updates)).toHaveLength(8);
+    expect(updates["Manual updates"]).toContain("--bin-dir '/home/user/my bin'");
+    expect(updates["Manual updates"]).toContain("install");
+    expect(updates["Automatic updates"]).toContain("install --auto");
     expect(result["systemd user unit"]).toContain(
       'ExecStart="/home/user/.local/bin/my program\\"$$%%"',
     );
@@ -466,6 +469,17 @@ for (const reach of ["local", "network"])
       reach === "network",
     );
   });
+it("issue 74: only offers update commands for the required program name", () => {
+  const result = setup({ ...fields, program: "/opt/context/server" });
+  expect(result["systemd user unit"]).toContain('ExecStart="/opt/context/server"');
+  expect(result).not.toHaveProperty("Manual updates");
+  expect(result).not.toHaveProperty("Automatic updates");
+  expect(result.Updates).toBe("Updates require a program named mcp-context-manager.");
+  const valid = setup({ ...fields, program: "/opt/context/mcp-context-manager" });
+  expect(valid["Manual updates"]).toContain("'/opt/context/mcp_context_update.py' --bin-dir '/opt/context'");
+  expect(valid["Automatic updates"]).toBe(valid["Manual updates"] + " --auto");
+  expect(valid).not.toHaveProperty("Updates");
+});
 it("rejects invalid setup paths and ports", () => {
   for (const port of ["0", "65536", "-1", "1.2", "abc"])
     expect(() => setup({ ...fields, port })).toThrow();
@@ -1204,6 +1218,23 @@ it("issue 68: uses certain default names and distinguishes identical folder name
   await userEvent.click(screen.getByRole("button", { name: /Switch project/ }));
   expect(screen.getByRole("menuitem", { name: "Shared folder (11111111)" })).toBeTruthy();
   expect(screen.getByRole("menuitem", { name: "Shared folder (22222222)" })).toBeTruthy();
+});
+
+it("issue 74: extends colliding project ID suffixes", async () => {
+  const entries = [
+    { project_id: "repo-1234deadbeef", name: "Shared folder", state: { state_key: "rust-v2" } },
+    { project_id: "repo-5678deadbeef", name: "Shared folder" },
+    { project_id: "repo-abcdef01", name: "Shared folder" },
+  ];
+  handler = (args) => ["projects", "cached_projects", "active_projects"].includes(args.mode)
+    ? { projects: entries, count: entries.length } : mock(args);
+  mount();
+  expect(await screen.findByRole("link", { name: "Shared folder (4deadbeef)" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Shared folder (8deadbeef)" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Shared folder (abcdef01)" })).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: /Switch project/ }));
+  expect(screen.getByRole("menuitem", { name: "Shared folder (4deadbeef)" })).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: "Shared folder (8deadbeef)" })).toBeTruthy();
 });
 
 it("issue 68: marks a vanished cache row and removes its lifetime from the reader", async () => {

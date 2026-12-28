@@ -44,7 +44,7 @@ export function setup({
   host,
   publicBase,
   authorizationServer,
-}: SetupFields) {
+}: SetupFields): Record<string, string> {
   for (const path of [root, repository, state, program]) {
     if (
       !path.startsWith("/") ||
@@ -154,8 +154,9 @@ export function setup({
         .map(([k, v]) => "Environment=" + unitQuote(k + "=" + v))
         .join("\n") +
       "\n[Install]\nWantedBy=default.target",
-    "Manual updates": updater,
-    "Automatic updates": updater + " --auto",
+    ...(program.endsWith("/mcp-context-manager")
+      ? { "Manual updates": updater, "Automatic updates": updater + " --auto" }
+      : { Updates: "Updates require a program named mcp-context-manager." }),
     "Docker Compose":
       "services:\n  context:\n    image: mcp-context-manager:local\n    environment:\n" +
       Object.entries(containerEnv)
