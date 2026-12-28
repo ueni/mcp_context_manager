@@ -452,7 +452,7 @@ Use `--version` to inspect the embedded release version.
 
 ### Standalone updates (Linux systemd user service)
 
-Use Python 3.11 or newer. Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+Use Python 3.10 or newer. Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
 and make it available in the user service's PATH. Obtain the release's
 `mcp_context_update.py`, binary, `SHA256SUMS` and
 `SHA256SUMS.sigstore.json`. Verify the checksum signature before the initial

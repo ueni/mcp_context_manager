@@ -184,7 +184,7 @@ def verify(stage, names):
         sums[name] = digest
     for name in names:
         with (stage / name).open("rb") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != sums.get(name):
+            if hashlib.sha256(source.read()).hexdigest() != sums.get(name):
                 raise ValueError("checksum mismatch")
 
 
