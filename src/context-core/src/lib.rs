@@ -5481,7 +5481,7 @@ fn metadata_snapshot(
             .map_or(0, |duration| duration.as_nanos());
         #[cfg(unix)]
         let changed_nanos = {
-            use std::os::unix::fs::MetadataExt;
+            use walkdir::os::unix::MetadataExt;
             i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec())
         };
         snapshot.insert(
