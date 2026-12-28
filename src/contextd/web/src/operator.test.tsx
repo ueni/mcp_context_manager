@@ -149,7 +149,7 @@ beforeEach(() => {
           result: { content: [{ text: JSON.stringify(value) }] },
         });
       } catch (e) {
-        return reply({ error: { message: String(e) } });
+        return reply({ error: { message: (e as Error).message } });
       }
     }),
   );
