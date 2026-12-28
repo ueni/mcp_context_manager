@@ -1138,7 +1138,23 @@ it("issue 68: displays compact commit sections with readable metadata and a full
   });
   handler = (args) => args.mode === "wiki_search"
     ? { results: [result(1, "historical"), result(12, "inapplicable")] }
-    : args.reference ? { excerpt: raw, project_id: "b", source_status: "historical" } : mock(args);
+    : args.reference
+      ? {
+          schema: "agent_wiki.source.v1",
+          status: "resolved",
+          source: {
+            source_id: "git-" + commit,
+            kind: "git",
+            title: "Shared title",
+            commit,
+            freshness: "historical",
+          },
+          excerpt: raw,
+          truncated: false,
+          reference: args.reference,
+          prompt_injection_signals: { detected: false },
+        }
+      : mock(args);
   mount("#wiki/a");
   const list = await screen.findByRole("listbox", { name: "wiki entries" });
   const rows = within(list).getAllByRole("option");
@@ -1192,16 +1208,74 @@ it("issue 68: uses certain default names and distinguishes identical folder name
 });
 
 it("issue 68: marks a vanished cache row and removes its lifetime from the reader", async () => {
-  handler = (args) => args.mode === "state_browser"
-    ? args.state_key ? { found: false } : { rows: [{ key: "vanished", type: "lookup", age_ms: 1000, remaining_ms: 60000 }] }
-    : mock(args);
+  let found = false;
+  let failList = false;
+  handler = (args) => {
+    if (args.mode !== "state_browser") return mock(args);
+    if (args.state_key)
+      return args.state_key === "vanished" && !found
+        ? { found: false }
+        : { found: true, expired: false, value: { text: "Available" } };
+    if (failList) throw Error("List unavailable");
+    return {
+      rows: [
+        { key: "vanished", type: "lookup", age_ms: 1000, remaining_ms: 60000 },
+        { key: "other", type: "lookup" },
+      ],
+    };
+  };
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+    matches: query === "(max-width: 860px)",
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  })));
   mount("#cache/a");
-  const row = await screen.findByRole("option", { name: /vanished/ });
-  expect(row.textContent).toContain("Expires in 1 min");
-  await userEvent.click(row);
+  const row = () => screen.getByRole("option", { name: /vanished/ });
+  await screen.findByRole("option", { name: /vanished/ });
+  expect(row().textContent).toContain("Expires in 1 min");
+  await userEvent.click(row());
   await screen.findByText("Entry expired or no longer cached.");
-  expect(row.textContent).toContain("Gone");
+  expect(row().textContent).toContain("Gone");
   expect(screen.queryByText(/Expires in|1 s ago/)).toBeNull();
+
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  await screen.findByText("Select an entry to read it.");
+  expect(row().textContent).toContain("Gone");
+  expect(row().textContent).not.toContain("Expires in");
+  await userEvent.click(screen.getByRole("option", { name: /other/ }));
+  await screen.findByRole("heading", { name: "other" });
+  expect(row().textContent).toContain("Gone");
+
+  // A later successful lookup clears the marker even without a list refresh.
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  found = true;
+  await userEvent.click(row());
+  await screen.findByRole("heading", { name: "vanished" });
+  await waitFor(() => expect(row().textContent).not.toContain("Gone"));
+
+  // Mark it missing again, then refresh the list.
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  found = false;
+  await userEvent.click(row());
+  await screen.findByText("Entry expired or no longer cached.");
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  expect(row().textContent).toContain("Gone");
+  failList = true;
+  await userEvent.click(screen.getByRole("button", { name: "Load entries" }));
+  await screen.findByText("Showing last known entries.");
+  expect(row().textContent).toContain("Gone");
+  failList = false;
+  await userEvent.click(screen.getByRole("button", { name: "Load entries" }));
+  await waitFor(() => expect(row().textContent).toContain("Expires in 1 min"));
+  expect(row().textContent).not.toContain("Gone");
+
+  // Missing keys from stored entries do not mark in-memory entries as gone.
+  await userEvent.click(row());
+  await screen.findByText("Entry expired or no longer cached.");
+  await userEvent.click(screen.getByRole("button", { name: "Back to list" }));
+  fireEvent.change(screen.getByLabelText("Cache"), { target: { value: "memory" } });
+  await waitFor(() => expect(row().textContent).toContain("Expires in 1 min"));
+  expect(row().textContent).not.toContain("Gone");
 });
 
 it("issue 68: falls back to System when browser storage is blocked", async () => {

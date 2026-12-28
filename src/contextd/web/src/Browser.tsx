@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListBox, ListBoxItem } from "react-aria-components";
 import {
   Api,
@@ -46,7 +46,7 @@ function wikiMetadata(row: Payload, projects: Project[]) {
   const id = row.project_id ?? row.reference?.project_id;
   return [
     projects.find((p) => p.project_id === id)?.name ?? id,
-    wikiFreshness(row.source_status ?? row.status),
+    wikiFreshness(row.source_status ?? row.source?.freshness ?? row.status),
   ].filter(Boolean).join(" · ");
 }
 function wikiSection(row: Payload) {
@@ -267,6 +267,7 @@ export function Browser({
   onAuth: () => void;
   polling: number | false;
 }) {
+  const client = useQueryClient();
   let selection: Payload = {};
   try {
     const decoded = JSON.parse(entry);
@@ -295,6 +296,13 @@ export function Browser({
   const readerRef = useRef<HTMLDivElement>(null);
   const priorEntry = useRef(entry);
   const args = selector(id);
+  const missingCacheKey = ["missing-cache-keys", id, source];
+  const missingCache = useQuery<string[]>({
+    queryKey: missingCacheKey,
+    queryFn: skipToken,
+    enabled: false,
+    initialData: [],
+  });
   const list = useQuery<Payload>({
     queryKey: ["browse", page, id, source, prefix, scope, search],
     retry: false,
@@ -302,26 +310,30 @@ export function Browser({
     refetchOnReconnect: Boolean(polling),
     refetchInterval: (query) =>
       query.state.status === "error" ? polling : false,
-    queryFn: async () =>
-      page === "cache"
-        ? api.admin("state_browser", {
+    queryFn: async () => {
+      if (page === "cache") {
+        const result = await api.admin("state_browser", {
+          ...args,
+          state_source: source,
+          state_prefix: prefix,
+          max_entries: limit,
+        });
+        client.setQueryData(missingCacheKey, []);
+        return result;
+      }
+      return page === "wiki"
+        ? api.tool("context_lookup", {
             ...args,
-            state_source: source,
-            state_prefix: prefix,
-            max_entries: limit,
+            mode: "wiki_search",
+            wiki_scope: scope,
+            query: search,
+            max_results: limit,
           })
-        : page === "wiki"
-          ? api.tool("context_lookup", {
-              ...args,
-              mode: "wiki_search",
-              wiki_scope: scope,
-              query: search,
-              max_results: limit,
-            })
-          : {
-              tools: await api.mcp("tools/list"),
-              resources: await api.mcp("resources/list"),
-            },
+        : {
+            tools: await api.mcp("tools/list"),
+            resources: await api.mcp("resources/list"),
+          };
+    },
   });
   const wikiStatus = useQuery({
     queryKey: ["wiki-status", id],
@@ -381,13 +393,26 @@ export function Browser({
     refetchOnReconnect: Boolean(polling),
     refetchInterval: (query) =>
       query.state.status === "error" ? polling : false,
-    queryFn: () => {
-      if (page === "cache")
-        return api.admin("state_browser", {
+    queryFn: async () => {
+      if (page === "cache") {
+        const result = await api.admin("state_browser", {
           ...args,
           state_source: source,
           state_key: selection.key,
         });
+        // Retain missing entries independently of the selected reader and the
+        // list request's success or failure.
+        if (
+          typeof result.found === "boolean" &&
+          typeof selection.key === "string"
+        )
+          client.setQueryData<string[]>(missingCacheKey, (missing = []) =>
+            result.found
+              ? missing.filter((key) => key !== selection.key)
+              : [...new Set([...missing, selection.key])],
+          );
+        return result;
+      }
       if (page === "wiki") {
         const ref =
           citation ??
@@ -583,7 +608,7 @@ export function Browser({
                         ? cacheSummary(
                             r,
                             selectedKey === key(r) ? selectedExpiry : undefined,
-                            selectedKey === key(r) && selectedGone,
+                            missingCache.data?.includes(r.key),
                           )
                         : page === "wiki" ? wikiExcerpt(r) : r.description}
                     </small>
