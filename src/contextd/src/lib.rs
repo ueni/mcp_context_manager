@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -552,29 +552,41 @@ async fn protected_resource_metadata(State(state): State<HttpState>) -> Response
     .into_response()
 }
 
-async fn context_pack_http(State(state): State<HttpState>, Json(payload): Json<Value>) -> Response {
+/// `context_pack` body with the REST-only alias `task` for `prompt`.
+struct RestContextPackRequest(ContextPackRequest);
+
+impl<'de> serde::Deserialize<'de> for RestContextPackRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut object = serde_json::Map::deserialize(deserializer)?;
+        if !object.contains_key("prompt")
+            && let Some(task) = object.remove("task")
+        {
+            object.insert("prompt".to_owned(), task);
+        }
+        ContextPackRequest::deserialize(Value::Object(object))
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+async fn context_pack_http(
+    State(state): State<HttpState>,
+    payload: Result<Json<RestContextPackRequest>, JsonRejection>,
+) -> Response {
     context_pack_http_response(&state.registry, payload).await
 }
 
 async fn context_pack_http_response(
     registry: &Arc<ProjectRegistry>,
-    mut payload: Value,
+    payload: Result<Json<RestContextPackRequest>, JsonRejection>,
 ) -> Response {
-    let Some(object) = payload.as_object_mut() else {
-        registry.record_context_pack_rejection(ContextPackRejectionClass::Schema);
-        return rest_error(StatusCode::BAD_REQUEST, "JSON body must be an object");
-    };
-    if !object.contains_key("prompt")
-        && let Some(task) = object.remove("task")
-    {
-        object.insert("prompt".to_owned(), task);
-    }
-    let request = match serde_json::from_value::<ContextPackRequest>(payload) {
-        Ok(request) => request,
-        Err(error) => {
+    let request = match payload {
+        Ok(Json(RestContextPackRequest(request))) => request,
+        Err(JsonRejection::JsonDataError(error)) => {
             registry.record_context_pack_rejection(ContextPackRejectionClass::Schema);
-            return rest_error(StatusCode::BAD_REQUEST, &error.to_string());
+            return rest_error(StatusCode::BAD_REQUEST, &error.body_text());
         }
+        Err(error) => return error.into_response(),
     };
     match run_context_pack_request(registry, request).await {
         Ok(bytes) => Response::builder()
@@ -1104,6 +1116,68 @@ mod tests {
         );
     }
 
+    async fn rest_body(body: String) -> Result<Json<RestContextPackRequest>, JsonRejection> {
+        use axum::extract::FromRequest;
+        let request = Request::post("/v1/context/pack")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("REST request");
+        Json::from_request(request, &()).await
+    }
+
+    #[tokio::test]
+    async fn context_pack_rest_body_is_typed_and_bounded() {
+        let accepted = |body: Value| async move {
+            rest_body(body.to_string())
+                .await
+                .map(|Json(request)| request.0.prompt)
+        };
+        assert_eq!(accepted(json!({"prompt": "a"})).await.unwrap(), "a");
+        assert_eq!(accepted(json!({"task": "b"})).await.unwrap(), "b");
+        for body in [
+            json!(["a"]),
+            json!("a"),
+            json!({}),
+            json!({"prompt": "a", "task": "b"}),
+            json!({"prompt": "a", "unknown": 1}),
+            json!({"prompt": 1}),
+        ] {
+            assert!(matches!(
+                accepted(body).await,
+                Err(JsonRejection::JsonDataError(_))
+            ));
+        }
+        let oversized = accepted(json!({"prompt": "a".repeat(3 * 1024 * 1024)})).await;
+        assert_eq!(
+            oversized.unwrap_err().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let root = tempfile::tempdir().expect("repository root");
+        let state = tempfile::tempdir().expect("state root");
+        std::fs::write(root.path().join("README.md"), "# fixture\n").expect("project marker");
+        let registry = Arc::new(
+            ProjectRegistry::new(
+                root.path().to_owned(),
+                state.path().to_owned(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("registry"),
+        );
+        let response =
+            context_pack_http_response(&registry, rest_body("[]".to_owned()).await).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let body: Value = serde_json::from_slice(&body).expect("REST error JSON");
+        assert_eq!(body["schema"], "context_http.error.v1");
+    }
+
     #[tokio::test]
     async fn context_pack_prompt_validation_has_mcp_rest_parity() {
         let root = tempfile::tempdir().expect("repository root");
@@ -1130,7 +1204,11 @@ mod tests {
                 .expect_err("MCP must reject an empty prompt");
             assert_eq!(mcp_error, "prompt is required");
 
-            let response = context_pack_http_response(&registry, json!({"prompt": prompt})).await;
+            let response = context_pack_http_response(
+                &registry,
+                rest_body(json!({"prompt": prompt}).to_string()).await,
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let body = response
                 .into_body()
@@ -1161,7 +1239,11 @@ mod tests {
         .expect("MCP context_pack.v2 JSON");
         assert_eq!(mcp["v"], 2);
 
-        let response = context_pack_http_response(&registry, json!({"prompt": prompt})).await;
+        let response = context_pack_http_response(
+            &registry,
+            rest_body(json!({"prompt": prompt}).to_string()).await,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = response
             .into_body()
