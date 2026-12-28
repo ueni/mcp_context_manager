@@ -146,6 +146,10 @@ struct ProjectSpec {
 }
 
 impl ProjectRegistry {
+    pub(crate) fn state_root(&self) -> &std::path::Path {
+        &self.state_root
+    }
+
     pub(crate) fn configuration_diagnostics(&self) -> Value {
         json!({
             "allowed_roots": self.allowed_roots.len(),

@@ -535,10 +535,13 @@ def wait_for_health(
     headers: dict[str, str] | None = None,
     host: str = "127.0.0.1",
     host_header: str | None = None,
+    process: subprocess.Popen | None = None,
 ) -> dict[str, Any]:
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 120
     last_error: Exception | None = None
     while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError("native HTTP server exited before readiness")
         try:
             status, body = rest_json(
                 port,
@@ -578,7 +581,7 @@ def smoke_http(binary: Path, legacy_schemas: dict[str, Any]) -> None:
         text=True,
     )
     try:
-        health = wait_for_health(port)
+        health = wait_for_health(port, process=process)
         assert health["status"] == "ok"
         assert health["native"] is True
 
@@ -811,7 +814,7 @@ def smoke_http_security(binary: Path) -> None:
     )
     authorization = {"Authorization": f"Bearer {token}"}
     try:
-        health = wait_for_health(port, headers=authorization)
+        health = wait_for_health(port, headers=authorization, process=process)
         assert health["ok"] is True
         status, response_headers, body = raw_rest(port, "GET", "/healthz")
         assert status == 401

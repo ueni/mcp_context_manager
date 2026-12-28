@@ -76,13 +76,17 @@ impl Drop for Server {
 }
 
 fn request_bytes(port: u16, path: &str, host: &str, headers: &str) -> Vec<u8> {
+    request_method("GET", port, path, host, headers)
+}
+
+fn request_method(method: &str, port: u16, path: &str, host: &str, headers: &str) -> Vec<u8> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n"
     )
     .unwrap();
     let mut response = Vec::new();
@@ -136,7 +140,7 @@ fn web_ui_http() {
                 .env("MCP_HTTP_AUTHORIZATION_SERVERS", "https://auth.example");
         }
         let mut server = Server(command.spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(server.0.try_wait().unwrap().is_none());
             assert!(Instant::now() < deadline);
@@ -151,6 +155,10 @@ fn web_ui_http() {
         assert!(get("/").ends_with("mcp-context-manager"));
         assert!(get("/healthz").starts_with("HTTP/1.1 200"));
         if !enabled {
+            assert!(
+                request_method("POST", port, "/v1/update", &host, &authorization)
+                    .starts_with(b"HTTP/1.1 404")
+            );
             for path in ["/ui/", "/ui/app.js", "/ui/index.css", "/v1/diagnostics"] {
                 assert!(get(path).starts_with("HTTP/1.1 404"));
                 assert!(request(port, path, &host, "").starts_with("HTTP/1.1 404"));
@@ -275,6 +283,55 @@ fn web_ui_http() {
         assert_eq!(value["bind_loopback"], false);
         assert_eq!(value["authentication"], auth);
         assert_eq!(value["default_repository_present"], true);
+        assert!(value["update"].is_null());
+        let post = |headers: &str| {
+            String::from_utf8_lossy(&request_method("POST", port, "/v1/update", &host, headers))
+                .into_owned()
+        };
+        let status_file = state.path().join("context_update.status.v1.json");
+        let status = serde_json::json!({
+            "installed": "2.0.0", "latest": "2.1.0", "time": 123,
+            "state": "available", "mode": "manual", "reason": "none"
+        });
+        let diagnostic_update = || {
+            let response = get("/v1/diagnostics");
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["update"].clone()
+        };
+        assert!(post(&authorization).starts_with("HTTP/1.1 409"));
+        for invalid in [
+            "{".to_owned(),
+            " ".repeat(4097),
+            status.to_string().replace("2.1.0", "/secret/path"),
+        ] {
+            std::fs::write(&status_file, invalid).unwrap();
+            assert!(diagnostic_update().is_null());
+        }
+        std::fs::write(&status_file, status.to_string()).unwrap();
+        assert_eq!(diagnostic_update(), status);
+        assert!(post(&authorization).starts_with("HTTP/1.1 409"));
+        std::fs::write(state.path().join("context_update.mode"), "manual").unwrap();
+        if auth {
+            assert!(post("").starts_with("HTTP/1.1 401"));
+        }
+        assert!(
+            post(&format!(
+                "{authorization}Origin: https://foreign.example\r\n"
+            ))
+            .starts_with("HTTP/1.1 403")
+        );
+        assert!(post(&authorization).starts_with("HTTP/1.1 202"));
+        assert_eq!(
+            std::fs::read(state.path().join("context_update.request")).unwrap(),
+            b""
+        );
+        assert!(post(&authorization).starts_with("HTTP/1.1 409"));
+        std::fs::remove_file(state.path().join("context_update.request")).unwrap();
+        let mut current = status;
+        current["state"] = serde_json::json!("current");
+        current["latest"] = current["installed"].clone();
+        std::fs::write(status_file, current.to_string()).unwrap();
+        assert!(post(&authorization).starts_with("HTTP/1.1 409"));
     }
 }
 

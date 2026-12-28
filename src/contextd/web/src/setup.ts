@@ -133,6 +133,15 @@ export function setup({
   };
   const url =
     "http://" + (network ? networkHost : "127.0.0.1") + originPort + "/mcp";
+  const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+  const updater = [
+    "python3",
+    shellQuote(program.slice(0, program.lastIndexOf("/") + 1) + "mcp_context_update.py"),
+    "--bin-dir", shellQuote(program.slice(0, program.lastIndexOf("/")) || "/"),
+    "--state-dir", shellQuote(state),
+    "--health-url", shellQuote("http://127.0.0.1:" + port + "/healthz"),
+    "install",
+  ].join(" ");
   return {
     "Environment file": Object.entries(env)
       .map(([k, v]) => k + "=" + quote(v))
@@ -145,6 +154,8 @@ export function setup({
         .map(([k, v]) => "Environment=" + unitQuote(k + "=" + v))
         .join("\n") +
       "\n[Install]\nWantedBy=default.target",
+    "Manual updates": updater,
+    "Automatic updates": updater + " --auto",
     "Docker Compose":
       "services:\n  context:\n    image: mcp-context-manager:local\n    environment:\n" +
       Object.entries(containerEnv)

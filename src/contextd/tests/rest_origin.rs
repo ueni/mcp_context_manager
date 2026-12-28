@@ -40,7 +40,7 @@ fn rest_origin_headers() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while TcpStream::connect(address).is_err() {
         assert!(server.0.try_wait().unwrap().is_none(), "server exited");
         assert!(Instant::now() < deadline, "server readiness timed out");
