@@ -380,7 +380,7 @@ it("formats every measurement label, unit, status, and missing value", () => {
         expect(measurement({ key, unit, current: missing, status })).toEqual({
           label,
           state,
-          value: "Unavailable",
+          value: "–",
         });
     }
   }
@@ -410,13 +410,13 @@ it("formats every watcher state and size boundary", () => {
     [2303402, "2.3 MB"],
     [1000000000, "1 GB"],
     [1500000000, "1.5 GB"],
-    [null, "Unavailable"],
-    [undefined, "Unavailable"],
+    [null, "–"],
+    [undefined, "–"],
   ])
     expect(size(bytes)).toBe(wording);
   expect(number(1234)).toBe("1,234");
-  expect(number(null)).toBe("Unavailable");
-  expect(number(undefined)).toBe("Unavailable");
+  expect(number(null)).toBe("–");
+  expect(number(undefined)).toBe("–");
   for (const [ms, wording] of [
     [0, "0 s"],
     [59000, "59 s"],
@@ -870,9 +870,9 @@ it("shows wiki refresh failures and distinguishes matching titles by owner and f
   const options = within(
     screen.getByRole("listbox", { name: "wiki entries" }),
   ).getAllByRole("option");
-  expect(options[0].textContent).toContain("Project: a · Freshness: current");
+  expect(options[0].textContent).toContain(hostile + " · Current");
   expect(options[1].textContent).toContain(
-    "Project: b · Freshness: historical",
+    "Beta · Historical",
   );
 });
 
@@ -1121,4 +1121,118 @@ it("emits canonical metadata URLs for normalized dot segments", () => {
       }),
     ).toThrow();
   }
+});
+
+it("issue 68: displays compact commit sections with readable metadata and a full reader", async () => {
+  const commit = "0322b10" + "a".repeat(33);
+  const raw = commit + "\nShared title\n\nExplain the change.\n src/file | 12 ++++\n image.png | Bin 0 -> 24 bytes\n 1 file changed, 12 insertions(+)\ndiff --git a/file b/file\n+Changed code";
+  const result = (line: number, status: string) => ({
+    page_id: "section-" + line,
+    project_id: "b",
+    title: "Shared title",
+    source_kind: "git",
+    source_status: status,
+    summary: raw,
+    sources: [{ commit }],
+    reference: { kind: "wiki_source", source_id: "git-" + commit, project_id: "b", start_line: line, end_line: line + 10 },
+  });
+  handler = (args) => args.mode === "wiki_search"
+    ? { results: [result(1, "historical"), result(12, "inapplicable")] }
+    : args.reference ? { excerpt: raw, project_id: "b", source_status: "historical" } : mock(args);
+  mount("#wiki/a");
+  const list = await screen.findByRole("listbox", { name: "wiki entries" });
+  const rows = within(list).getAllByRole("option");
+  expect(rows).toHaveLength(2);
+  expect(rows[0].textContent).toContain("Commit 0322b10 · Lines 1–11");
+  expect(rows[1].textContent).toContain("Commit 0322b10 · Lines 12–22");
+  expect(rows[0].textContent).toContain("Beta · Historical");
+  expect(rows[1].textContent).toContain("Beta");
+  expect(rows[1].textContent).not.toContain("inapplicable");
+  for (const row of rows) {
+    expect(row.textContent).not.toContain(commit);
+    expect(row.textContent).not.toContain("file changed");
+    expect(row.textContent).not.toContain("Bin 0");
+    expect(row.textContent).not.toContain("diff --git");
+    expect(row.querySelector(".wiki-excerpt")?.textContent).toContain("Explain the change.");
+  }
+  expect(readFileSync("src/style.css", "utf8")).toContain("-webkit-line-clamp: 2");
+  await userEvent.click(rows[0]);
+  await screen.findByText((_, element) => element?.tagName === "PRE" && element.textContent === raw);
+  expect(screen.getAllByText("Beta · Historical")).toHaveLength(2);
+});
+
+it("issue 68: displays missing status measurements and omits unreported cache sizes", async () => {
+  handler = (args) => args.mode === "cache_stats"
+    ? { namespaces: { symbols: { entries: 1441 }, file: { entries: 1, bytes: 0 } } }
+    : args.mode === "measurement_report"
+      ? { ...mock(args), matrix: { checks: [{ key: "quality.noise_ratio", status: "insufficient" }] } }
+      : mock(args);
+  mount("#project/a");
+  const check = await screen.findByRole("row", { name: /Unneeded results/ });
+  expect(within(check).getByText("–")).toBeTruthy();
+  expect(within(check).getByText("Not enough data")).toBeTruthy();
+  expect(screen.getByText("Symbols · 1,441 entries")).toBeTruthy();
+  expect(screen.getByText("Files · 1 entries · 0 B")).toBeTruthy();
+});
+
+it("issue 68: uses certain default names and distinguishes identical folder names", async () => {
+  const entries = [
+    { project_id: "project-11111111", name: "Shared folder", state: { state_key: "rust-v2" } },
+    { project_id: "project-22222222", name: "Shared folder" },
+  ];
+  handler = (args) => ["projects", "cached_projects", "active_projects"].includes(args.mode)
+    ? { projects: entries, count: entries.length } : mock(args);
+  mount();
+  expect(await screen.findByRole("link", { name: "Shared folder (11111111)" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Shared folder (22222222)" })).toBeTruthy();
+  expect(screen.queryByText("Configured default repository")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: /Switch project/ }));
+  expect(screen.getByRole("menuitem", { name: "Shared folder (11111111)" })).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: "Shared folder (22222222)" })).toBeTruthy();
+});
+
+it("issue 68: marks a vanished cache row and removes its lifetime from the reader", async () => {
+  handler = (args) => args.mode === "state_browser"
+    ? args.state_key ? { found: false } : { rows: [{ key: "vanished", type: "lookup", age_ms: 1000, remaining_ms: 60000 }] }
+    : mock(args);
+  mount("#cache/a");
+  const row = await screen.findByRole("option", { name: /vanished/ });
+  expect(row.textContent).toContain("Expires in 1 min");
+  await userEvent.click(row);
+  await screen.findByText("Entry expired or no longer cached.");
+  expect(row.textContent).toContain("Gone");
+  expect(screen.queryByText(/Expires in|1 s ago/)).toBeNull();
+});
+
+it("issue 68: falls back to System when browser storage is blocked", async () => {
+  const storage = vi.spyOn(window, "localStorage", "get").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });
+  try {
+    expect(() => window.eval(readFileSync("public/theme.js", "utf8"))).not.toThrow();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    mount();
+    const theme = await screen.findByLabelText("Theme");
+    expect((theme as HTMLSelectElement).value).toBe("system");
+    fireEvent.change(theme, { target: { value: "dark" } });
+    expect((theme as HTMLSelectElement).value).toBe("system");
+  } finally {
+    storage.mockRestore();
+  }
+});
+
+it("issue 68: announces a rejected token and focuses the field", async () => {
+  unauthorized = true;
+  mount();
+  const field = await screen.findByLabelText("Bearer token");
+  expect(screen.queryByText("This token was not accepted")).toBeNull();
+  fireEvent.change(field, { target: { value: "incorrect" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  const alert = await screen.findByText("This token was not accepted");
+  expect(alert.getAttribute("role")).toBe("alert");
+  const retry = screen.getByLabelText("Bearer token");
+  expect(retry.getAttribute("aria-invalid")).toBe("true");
+  expect(retry.getAttribute("aria-describedby")).toBe(alert.id);
+  expect(document.activeElement).toBe(retry);
+  fireEvent.change(retry, { target: { value: "secret" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  await screen.findByText("The server is running and everything looks good");
 });

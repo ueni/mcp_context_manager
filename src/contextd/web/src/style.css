@@ -419,6 +419,12 @@ tr:last-child td {
   color: var(--mute);
   font-size: 13px;
 }
+.row .wiki-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .read {
   padding: 20px 22px;
   display: grid;

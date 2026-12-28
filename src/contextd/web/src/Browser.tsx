@@ -7,11 +7,18 @@ import {
   expired,
   selector,
   type Payload,
+  type Project,
 } from "./api";
 import { size, duration } from "./format";
 const limit = 100;
-function cacheSummary(row: Payload, authoritativeExpiry?: boolean) {
-  const parts = [row.type ?? row.namespace ?? row.schema, size(row.size_chars)];
+function cacheSummary(
+  row: Payload,
+  authoritativeExpiry?: boolean,
+  gone = false,
+) {
+  const parts = [row.type ?? row.namespace ?? row.schema];
+  if (gone) return [...parts, "Gone"].filter(Boolean).join(" · ");
+  if (typeof row.size_chars === "number") parts.push(size(row.size_chars));
   if (row.type !== "file") {
     if (row.age_ms != null) parts.push(`${duration(row.age_ms)} ago`);
     else if (row.updated_at ?? row.created_at)
@@ -24,6 +31,55 @@ function cacheSummary(row: Payload, authoritativeExpiry?: boolean) {
     else if (row.expires_at) parts.push(`Expires ${row.expires_at}`);
   }
   return parts.filter(Boolean).join(" · ");
+}
+function wikiFreshness(status: string) {
+  return ({
+    current: "Current",
+    historical: "Historical",
+    unverified: "Unverified",
+    stale_or_unverified: "Out of date or unverified",
+    superseded: "Superseded",
+    archived: "Archived",
+  } as Record<string, string>)[status];
+}
+function wikiMetadata(row: Payload, projects: Project[]) {
+  const id = row.project_id ?? row.reference?.project_id;
+  return [
+    projects.find((p) => p.project_id === id)?.name ?? id,
+    wikiFreshness(row.source_status ?? row.status),
+  ].filter(Boolean).join(" · ");
+}
+function wikiSection(row: Payload) {
+  const ref = row.reference;
+  if (ref?.kind !== "wiki_source") return undefined;
+  const commit = row.sources?.[0]?.commit ?? row.applicability?.commit;
+  const source = commit ? `Commit ${commit.slice(0, 7)}` : undefined;
+  const range = ref.start_line != null
+    ? `Lines ${ref.start_line}–${ref.end_line ?? ref.start_line}`
+    : undefined;
+  const offset = ref.start_line === ref.end_line && ref.start_byte != null
+    ? `Byte ${ref.start_byte}`
+    : undefined;
+  return [source, range, offset].filter(Boolean).join(" · ");
+}
+function wikiExcerpt(row: Payload) {
+  const summary = String(row.summary ?? row.description ?? "");
+  if (row.source_kind !== "git") return summary;
+  // Git source excerpts contain the original show header, stats and patch.
+  // Keep the commit message, or plain changed text from a later section.
+  const metadata =
+    /^(?:[a-f0-9]{40,64}$|diff --git |index |--- |\+\+\+ |@@|\\ No newline|(?:new|deleted) file mode|old mode|new mode|Binary files)/;
+  const statistics =
+    /^\s*(?:.*\s\|\s+(?:\d+|Bin\b)|\d+ files? changed|create mode |delete mode |mode change )/;
+  return summary.split("\n")
+    .filter(
+      (line) => !metadata.test(line.trim()) &&
+        !statistics.test(line) &&
+        line.trim() !== row.title,
+    )
+    .map((line) => line.replace(/^[+ -]/, "").trim())
+    .filter(Boolean)
+    .join(" ");
 }
 function Raw({ value }: { value: unknown }) {
   const content =
@@ -90,8 +146,10 @@ function parameterRows(
 function WikiPage({
   result,
   resolve,
+  projects,
 }: {
   result: Payload;
+  projects: Project[];
   resolve: (reference: Payload) => void;
 }) {
   const page = result.page ?? result.content ?? result;
@@ -106,10 +164,7 @@ function WikiPage({
         </p>
       )}
       <h2>{page.title ?? result.source?.title ?? "Wiki detail"}</h2>
-      <p>
-        {result.project_id ?? page.project_id ?? result.reference?.project_id} ·{" "}
-        {result.source_status ?? result.status}
-      </p>
+      <p>{wikiMetadata({ ...page, ...result }, projects)}</p>
       {result.excerpt !== undefined ? (
         <>
           <Raw value={result.excerpt} />
@@ -200,7 +255,9 @@ export function Browser({
   onEntry,
   onAuth,
   polling,
+  projects,
 }: {
+  projects: Project[];
   page: "cache" | "wiki" | "tools";
   api: Api;
   id: string;
@@ -374,6 +431,7 @@ export function Browser({
   }, [entry]);
   const selectedExpiry =
     typeof detail.data?.expired === "boolean" ? detail.data.expired : undefined;
+  const selectedGone = page === "cache" && detail.data?.found === false;
   const select = (
     value: string,
     mode: string | undefined = page === "cache"
@@ -520,19 +578,20 @@ export function Browser({
                     textValue={String(r.title ?? r.name ?? r.key ?? r.page_id)}
                   >
                     <b>{r.title ?? r.name ?? r.key ?? r.page_id}</b>
-                    <small>
+                    <small className={page === "wiki" ? "wiki-excerpt" : undefined}>
                       {page === "cache"
                         ? cacheSummary(
                             r,
                             selectedKey === key(r) ? selectedExpiry : undefined,
+                            selectedKey === key(r) && selectedGone,
                           )
-                        : (r.description ?? r.summary)}
+                        : page === "wiki" ? wikiExcerpt(r) : r.description}
                     </small>
                     {page === "wiki" && (
-                      <small>
-                        Project: {r.project_id ?? "Unavailable"} · Freshness:{" "}
-                        {r.source_status ?? "Unavailable"}
-                      </small>
+                      <>
+                        {wikiSection(r) && <small>{wikiSection(r)}</small>}
+                        <small>{wikiMetadata(r, projects)}</small>
+                      </>
                     )}
                     {page === "cache" && r.preview && (
                       <small>{String(r.preview).slice(0, 200)}</small>
@@ -570,7 +629,7 @@ export function Browser({
                   <h2>{selection.key}</h2>
                   {selected && (
                     <p className="mute">
-                      {cacheSummary(selected, selectedExpiry)}
+                      {cacheSummary(selected, selectedExpiry, selectedGone)}
                     </p>
                   )}
                   {!detail.data.found ? (
@@ -591,6 +650,7 @@ export function Browser({
                   )}
                   <WikiPage
                     result={detail.data}
+                    projects={projects}
                     resolve={(reference) =>
                       select(
                         JSON.stringify({

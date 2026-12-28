@@ -90,7 +90,7 @@ export function Facts({ facts }: { facts: [string, unknown][] }) {
       {facts.map(([label, value]) => (
         <div key={label}>
           <dt>{label}</dt>
-          <dd>{value == null ? "Unavailable" : String(value)}</dd>
+          <dd>{value == null ? "–" : String(value)}</dd>
         </div>
       ))}
     </dl>
@@ -128,9 +128,13 @@ type Action = (typeof actions)[number];
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 function Theme() {
-  const [choice, setChoice] = useState(
-    localStorage.getItem("theme") || "system",
-  );
+  const [choice, setChoice] = useState(() => {
+    try {
+      return localStorage.getItem("theme") || "system";
+    } catch {
+      return "system";
+    }
+  });
   return (
     <label>
       Theme
@@ -138,9 +142,14 @@ function Theme() {
         className="in"
         value={choice}
         onChange={(e) => {
-          setChoice(e.target.value);
-          localStorage.setItem("theme", e.target.value);
-          window.dispatchEvent(new Event("themechange"));
+          let next = e.target.value;
+          try {
+            localStorage.setItem("theme", next);
+          } catch {
+            next = "system";
+          }
+          setChoice(next);
+          window.dispatchEvent(new CustomEvent("themechange", { detail: next }));
         }}
       >
         <option value="system">System</option>
@@ -162,6 +171,7 @@ export function App() {
   const [online, setOnline] = useState(navigator.onLine);
   const [signin, setSignin] = useState(false);
   const [draft, setDraft] = useState("");
+  const [rejected, setRejected] = useState(false);
   const [palette, setPalette] = useState(false);
   const [search, setSearch] = useState("");
   const [confirm, setConfirm] = useState<Action>();
@@ -271,20 +281,47 @@ export function App() {
         usage.error,
         details.error,
       ].some((e) => e instanceof AuthenticationRequired)
-    )
+    ) {
+      setRejected(Boolean(token));
       setSignin(true);
+    }
   }, [
+    token,
     diagnostics.error,
     catalog.error,
     active.error,
     usage.error,
     details.error,
   ]);
+  const catalogProjects: Project[] = catalog.data?.projects ?? [];
+  const defaultProject = [...catalogProjects, ...activeProjects].find(isDefault);
+  const namedProjects = [
+    ...catalogProjects,
+    ...activeProjects.filter(
+      (p) => !catalogProjects.some((known) => known.project_id === p.project_id),
+    ),
+  ].map((p, _, all) => ({
+    ...p,
+    name: all.some(
+      (other) => other.project_id !== p.project_id && other.name === p.name,
+    )
+      ? `${p.name} (${p.project_id.slice(-8)})`
+      : p.name,
+  }));
+  const defaultName =
+    namedProjects.find((p) => p.project_id === defaultProject?.project_id)
+      ?.name ?? "Configured default repository";
   const projects: Project[] = [
-    { project_id: "default", name: "Configured default repository" },
-    ...(catalog.data?.projects ?? []),
+    { project_id: "default", name: defaultName },
+    ...namedProjects.filter(
+      (p) =>
+        p.project_id !== defaultProject?.project_id &&
+        catalogProjects.some((known) => known.project_id === p.project_id),
+    ),
   ];
-  const project = projects.find((p) => p.project_id === id);
+  const project = (id === "default" ? projects : namedProjects).find(
+    (p) => p.project_id === id,
+  );
   const old =
     !online ||
     active.isError ||
@@ -321,7 +358,10 @@ export function App() {
         client.invalidateQueries({ queryKey: ["usage"] }),
       ]);
     } catch (error) {
-      if (error instanceof AuthenticationRequired) setSignin(true);
+      if (error instanceof AuthenticationRequired) {
+        setRejected(Boolean(token));
+        setSignin(true);
+      }
       setMessage({
         text: `${action.label} failed: ${errorText(error)}.`,
         project: target,
@@ -393,8 +433,14 @@ export function App() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               required
+              autoFocus
+              aria-invalid={rejected || undefined}
+              aria-describedby={rejected ? "token-error" : undefined}
             />
           </label>
+          {rejected && (
+            <p id="token-error" role="alert">This token was not accepted</p>
+          )}
           <button className="btn pri">Connect</button>
         </form>
       </main>
@@ -599,8 +645,10 @@ export function App() {
                           text: `Found ${result.total_count ?? result.count ?? 0} projects.`,
                         });
                       } catch (e) {
-                        if (e instanceof AuthenticationRequired)
+                        if (e instanceof AuthenticationRequired) {
+                          setRejected(Boolean(token));
                           setSignin(true);
+                        }
                         setMessage({ text: `Rescan failed: ${errorText(e)}.` });
                       } finally {
                         setRescanning(false);
@@ -799,7 +847,8 @@ export function App() {
                                   symbols: "Symbols",
                                 } as Payload
                               )[name] ?? name}{" "}
-                              · {number(s.entries)} entries · {size(s.bytes)}
+                              · {number(s.entries)} entries
+                              {typeof s.bytes === "number" && ` · ${size(s.bytes)}`}
                             </p>
                           );
                         })}
@@ -834,7 +883,11 @@ export function App() {
                 location.hash = href(page, id, entryId, mode);
                 setCurrent(route());
               }}
-              onAuth={() => setSignin(true)}
+              projects={namedProjects}
+              onAuth={() => {
+                setRejected(Boolean(token));
+                setSignin(true);
+              }}
             />
           )}
         </div>
