@@ -317,7 +317,8 @@ def main():
         raise SystemExit("invalid control character in option")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.service", args.service):
         raise SystemExit("invalid service name")
-    args.state_dir.mkdir(parents=True, exist_ok=True)
+    if args.command != "remove":
+        args.state_dir.mkdir(parents=True, exist_ok=True)
     if args.command == "remove" and not args.bin_dir.exists():
         configure(args)
         return

@@ -332,20 +332,26 @@ updater.main()
 
     def test_remove_with_or_without_program_directory(self):
         units = self.root / "config/systemd/user"
-        for missing in (False, True):
-            with self.subTest(missing=missing):
+        for missing, nested in ((False, False), (True, False), (True, True)):
+            with self.subTest(missing=missing, nested=nested):
+                self.bin = self.root / f"bin-{missing}-{nested}"
+                self.state = (self.bin if nested else self.root) / f"state-{missing}-{nested}"
+                self.bin.mkdir()
+                self.state.mkdir()
                 with patch.object(updater, "run"):
                     updater.configure(self.args("install"))
                 (self.state / updater.STATUS).touch()
                 (self.state / updater.REQUEST).touch()
                 if missing:
                     shutil.rmtree(self.bin)
+                updater.systemctl.reset_mock()
                 with patch.object(sys, "argv", [updater.TOOL, "--bin-dir", str(self.bin),
                                                "--state-dir", str(self.state), "remove"]), \
                         patch.object(updater.fcntl, "flock", wraps=updater.fcntl.flock) as lock:
                     updater.main()
                 self.assertEqual(lock.call_count, 0 if missing else 1)
                 self.assertEqual(self.bin.exists(), not missing)
+                self.assertEqual(self.state.exists(), not (missing and nested))
                 self.assertFalse(list(units.iterdir()))
                 for name in (updater.MODE, updater.STATUS, updater.REQUEST):
                     self.assertFalse((self.state / name).exists())
