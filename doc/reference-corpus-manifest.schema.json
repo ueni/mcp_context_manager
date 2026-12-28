@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/ueni/mcp_context_manager/blob/dev/v2.x.x/doc/reference-corpus-manifest.schema.json",
+  "$id": "https://github.com/ueni/mcp_context_manager/blob/main/doc/reference-corpus-manifest.schema.json",
   "title": "Governed project reference corpus manifest",
   "type": "object",
   "additionalProperties": false,

@@ -990,6 +990,13 @@ impl ProjectIndex {
         symbols
     }
 
+    /// Metadata only, without recording file cache hits.
+    pub fn cached_file_sizes(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.files
+            .iter()
+            .map(|(path, content)| (path.as_str(), content.len()))
+    }
+
     pub fn cache_diagnostics(&self) -> (u64, u64, u64, u64, u64, u64, u64, usize, u64) {
         (
             self.cache_diagnostics.file_hits.load(Ordering::Relaxed),

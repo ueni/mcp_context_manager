@@ -82,8 +82,11 @@ For portable agent guidance, read
 - Keep this repository focused on compact context management for coding agents.
   Accepted scope includes shared wiki state and bounded pack evidence, persisted
   bounded caches, the optional external PDF companion, and the optional external
-  terminal operator monitor. `contextd` is headless, with no browser/web UI,
-  downloader, PDF extractor, OCR, or model inference. See the
+  terminal operator monitor, opt-in embedded HTTP operator web app and external
+  standalone Linux updater. The web app may request an update through generated
+  state.
+  `contextd` is headless by default, with no downloader, PDF extractor, OCR,
+  or model inference. See the
   [threat model](doc/threat-model.md), [wiki validation](doc/wiki-validation.md),
   and [migration limits](doc/cache-removal-validation.md).
 - Future feature work requires a source issue and a linked, reviewed pull request.
@@ -123,6 +126,11 @@ For portable agent guidance, read
   or diagnostic and add focused tests.
 - Preserve deterministic field order for public compact output where practical.
 - Do not commit generated state unless it is an intentional fixture or sample.
+- Commit the reproducible operator frontend build in `src/contextd/web/dist/`
+  with source changes. Run `npm ci --no-audit --no-fund`, `npm run lint`,
+  `npm test` and `npm run build` in `src/contextd/web/`. Runtime npm dependencies
+  must use permissive licences and their licence texts ship with the build.
+  Rust builds embed the assets without Node.js.
 
 ## Validation
 

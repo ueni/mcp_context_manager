@@ -39,6 +39,17 @@ class SessionlessContinuationTests(unittest.TestCase):
                     },
                 }
                 result = {"content": [{"type": "text", "text": json.dumps(pack)}]}
+            elif 40 <= request_id <= 46:
+                payloads = {
+                    40: {"rows": [{"key": "pack:fixture"}]},
+                    41: {"found": True, "value": {}},
+                    42: {"rows": [{"key": "lookup/fixture"}]},
+                    43: {"found": True, "value": {}},
+                    44: {"status": "ready"},
+                    45: {"results": [{"reference": {"kind": "wiki"}, "page_id": "fixture", "project_id": "default"}]},
+                    46: {"status": "resolved"},
+                }
+                result = {"content": [{"type": "text", "text": json.dumps(payloads[request_id])}]}
             elif request_id == 10:
                 return {
                     "error": {

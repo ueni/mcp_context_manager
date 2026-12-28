@@ -118,6 +118,27 @@ def exercise_sessionless(
     assert_continuation_reused(second)
     assert tool_json(second)["id"] == first["id"]
 
+    def browse_tool(request_id: int, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return tool_json(call(request(request_id, "tools/call", {"name": name, "arguments": arguments})))
+
+    stored = browse_tool(40, "context_admin", {"mode": "state_browser", "max_entries": 20})
+    assert stored["rows"]
+    opened = browse_tool(41, "context_admin", {"mode": "state_browser", "state_key": stored["rows"][0]["key"]})
+    assert opened["found"] and "value" in opened
+    memory = browse_tool(42, "context_admin", {"mode": "state_browser", "state_source": "memory", "max_entries": 20})
+    assert memory["rows"]
+    opened = browse_tool(43, "context_admin", {"mode": "state_browser", "state_source": "memory", "state_key": memory["rows"][0]["key"]})
+    assert opened["found"] and "value" in opened
+    browse_tool(44, "context_admin", {"mode": "wiki", "action": "refresh", "max_files": 1})
+    wiki = browse_tool(45, "context_lookup", {"mode": "wiki_search", "query": "", "wiki_scope": "selected_project", "max_results": 20})
+    assert wiki["results"]
+    row = wiki["results"][0]
+    if row["reference"]["kind"] == "wiki_source":
+        page = browse_tool(46, "result_reference_resolve", {"reference": row["reference"], "project_id": row["project_id"]})
+    else:
+        page = browse_tool(46, "context_lookup", {"mode": "wiki_get", "path": row["page_id"], "project_id": row["project_id"]})
+    assert page["status"] == "resolved"
+
     unsupported = sessionless_message(request(10, "tools/list"))
     unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2099-01-01"
     error = exchange(unsupported, 400)["error"]
@@ -514,10 +535,13 @@ def wait_for_health(
     headers: dict[str, str] | None = None,
     host: str = "127.0.0.1",
     host_header: str | None = None,
+    process: subprocess.Popen | None = None,
 ) -> dict[str, Any]:
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 120
     last_error: Exception | None = None
     while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError("native HTTP server exited before readiness")
         try:
             status, body = rest_json(
                 port,
@@ -543,6 +567,7 @@ def smoke_http(binary: Path, legacy_schemas: dict[str, Any]) -> None:
     environment.update(
         {
             "HOST": "127.0.0.1",
+            "MCP_HTTP_WEB_UI": "1",
             "PORT": str(port),
             "MCP_CONTEXT_STATE_DIR": "/tmp/mcp-context-native-smoke-http",
             "MCP_HTTP_PUBLIC_BASE_URL": "https://context.example",
@@ -556,9 +581,34 @@ def smoke_http(binary: Path, legacy_schemas: dict[str, Any]) -> None:
         text=True,
     )
     try:
-        health = wait_for_health(port)
+        health = wait_for_health(port, process=process)
         assert health["status"] == "ok"
         assert health["native"] is True
+
+        origin = {"Origin": f"http://127.0.0.1:{port}"}
+        for path, content_type in (
+            ("/ui/", "text/html"),
+            ("/ui/app.js", "text/javascript"),
+            ("/ui/theme.js", "text/javascript"),
+            ("/ui/index.css", "text/css"),
+        ):
+            status, headers, body = raw_rest(port, "GET", path, headers=origin)
+            assert status == 200 and body
+            assert headers["content-type"].startswith(content_type)
+        status, diagnostics = rest_json(port, "GET", "/v1/diagnostics", headers=origin)
+        assert status == 200 and diagnostics["schema"] == "context_http.diagnostics.v1"
+        message = sessionless_message(request(901, "tools/call", {
+            "name": "context_admin", "arguments": {"mode": "projects", "max_entries": 1000}
+        }))
+        message["params"]["_meta"]["io.modelcontextprotocol/clientInfo"] = {
+            "name": "operator-ui", "version": "1.0"
+        }
+        status, headers, response = http_json(port, message, extra_headers={
+            **origin, "MCP-Protocol-Version": SESSIONLESS_VERSION,
+            "Mcp-Method": "tools/call", "Mcp-Name": "context_admin",
+        })
+        assert status == 200 and "mcp-session-id" not in headers
+        assert response is not None and isinstance(tool_json(response)["projects"], list)
 
         def exchange(message: dict[str, Any], expected_status: int) -> dict[str, Any]:
             meta = message["params"]["_meta"]
@@ -764,7 +814,7 @@ def smoke_http_security(binary: Path) -> None:
     )
     authorization = {"Authorization": f"Bearer {token}"}
     try:
-        health = wait_for_health(port, headers=authorization)
+        health = wait_for_health(port, headers=authorization, process=process)
         assert health["ok"] is True
         status, response_headers, body = raw_rest(port, "GET", "/healthz")
         assert status == 401

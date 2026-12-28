@@ -30,6 +30,14 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install web packages for the licence check and notices
+        run: npm ci --no-audit --no-fund --prefix src/contextd/web
+
       - name: Validate version
         run: |
           if [ "$GITHUB_REF_TYPE" != "branch" ]; then
@@ -87,6 +95,8 @@ jobs:
           mkdir -p release
           cp dist/mcp-context-manager-linux-x86_64-glibc "release/mcp-context-manager-${VERSION}-linux-x86_64-glibc"
           cp dist/mcp-context-manager-linux-x86_64-musl "release/mcp-context-manager-${VERSION}-linux-x86_64-musl"
+          cp dist/THIRD-PARTY.txt dist/THIRD-PARTY.json release/
+          cp scripts/mcp_context_update.py release/
 
       - name: Smoke test glibc executable
         run: python3 scripts/smoke_native_mcp.py "release/mcp-context-manager-${VERSION}-linux-x86_64-glibc"
@@ -113,6 +123,17 @@ jobs:
         working-directory: release
         run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
 
+      - name: Test the update from the previous release before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          previous="$(gh release view --json tagName --jq .tagName)"
+          gh release download "$previous" --pattern '*-linux-x86_64-glibc' --dir previous
+          chmod 0755 previous/*
+          python3 scripts/smoke_update.py --from previous/*-linux-x86_64-glibc --release-dir release
+
       - name: Push release commit and tag
         run: git push --atomic origin "HEAD:${GITHUB_REF_NAME}" "$TAG"
 
@@ -123,3 +144,8 @@ jobs:
           gh release create "$TAG" release/* \
             --title "$TAG" \
             --notes "Release $TAG. Artifacts include the Alpine Docker image archive, glibc and musl standalone Linux server executables, checksums, and Sigstore signature bundle."
+
+      - name: Test the update with the published release
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          python3 scripts/smoke_update.py --from previous/*-linux-x86_64-glibc --github

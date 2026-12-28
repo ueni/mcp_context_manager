@@ -1,0 +1,22 @@
+{
+  "lockSha256": "806b0082c9a4c7518e4fcdf8704b3e0a980a6ddfd9861b0887111b8a2c5190c2",
+  "packages": [
+    "node_modules/@internationalized/string",
+    "node_modules/@tanstack/query-core",
+    "node_modules/@tanstack/react-query",
+    "node_modules/clsx",
+    "node_modules/react",
+    "node_modules/react-aria",
+    "node_modules/react-aria-components",
+    "node_modules/react-dom",
+    "node_modules/react-stately",
+    "node_modules/scheduler",
+    "node_modules/tailwindcss",
+    "node_modules/use-sync-external-store",
+    "node_modules/vite"
+  ],
+  "fonts": [
+    "node_modules/@fontsource/ibm-plex-mono",
+    "node_modules/@fontsource/ibm-plex-sans"
+  ]
+}

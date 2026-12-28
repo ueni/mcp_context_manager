@@ -7,6 +7,5 @@ version: 2
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
-    target-branch: "dev/v2.x.x"
     schedule:
       interval: "weekly"

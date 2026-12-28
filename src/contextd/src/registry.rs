@@ -146,6 +146,21 @@ struct ProjectSpec {
 }
 
 impl ProjectRegistry {
+    pub(crate) fn state_root(&self) -> &std::path::Path {
+        &self.state_root
+    }
+
+    pub(crate) fn configuration_diagnostics(&self) -> Value {
+        json!({
+            "allowed_roots": self.allowed_roots.len(),
+            "missing_roots": self.allowed_roots.iter().filter(|root| !self.map_host_path(root).0.is_dir()).count(),
+            "default_repository_present": self.base_root.is_dir(),
+            "blocking_concurrency": self.blocking.limit,
+            "request_timeout_secs": self.blocking.request_timeout.as_secs(),
+            "cancellation_grace_secs": self.blocking.cancellation_grace.as_secs(),
+        })
+    }
+
     pub fn from_env(base_root: PathBuf, state_root: PathBuf) -> Result<Self> {
         let allowed_roots =
             split_env_list(&env::var("MCP_CONTEXT_ALLOWED_ROOTS").unwrap_or_default())
@@ -1106,9 +1121,15 @@ impl ProjectRegistry {
         } else {
             None
         };
+        let (results, truncated) = self.shared_wiki.search_for_checkout_bounded(
+            &request.query,
+            selected.as_deref(),
+            Some(active.project_id()),
+            usize::from(request.max_results),
+            false,
+        )?;
         Ok(
-            json!({"schema":"agent_wiki.search.v1", "generation":self.shared_wiki.generation(),
-            "results":self.shared_wiki.search_for_checkout(&request.query,selected.as_deref(),Some(active.project_id()),usize::from(request.max_results),false)?}),
+            json!({"schema":"agent_wiki.search.v1", "generation":self.shared_wiki.generation(), "results":results, "truncated":truncated}),
         )
     }
 

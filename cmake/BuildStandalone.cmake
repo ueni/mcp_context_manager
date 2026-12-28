@@ -48,7 +48,7 @@ export CARGO_HOME=/workspace/.downloads/cargo
 export CARGO_TARGET_DIR=/workspace/.downloads/cargo-target/glibc
 TARGET=x86_64-unknown-linux-gnu
 rustup target add "$TARGET"
-cargo build --locked --release --target "$TARGET" -p contextd --bin mcp-context-manager
+MCP_NOTICES_FILE=/workspace/dist/THIRD-PARTY.txt cargo build --locked --release --target "$TARGET" -p contextd --bin mcp-context-manager
 OUTPUT="/workspace/dist/$MCP_OUTPUT_NAME"
 cp "$CARGO_TARGET_DIR/$TARGET/release/mcp-context-manager" "$OUTPUT"
 chmod 0755 "$OUTPUT"
@@ -76,7 +76,7 @@ export CARGO_HOME=/workspace/.downloads/cargo
 export CARGO_TARGET_DIR=/workspace/.downloads/cargo-target/musl
 TARGET=x86_64-unknown-linux-musl
 rustup target add "$TARGET"
-cargo build --locked --release --target "$TARGET" -p contextd --bin mcp-context-manager
+MCP_NOTICES_FILE=/workspace/dist/THIRD-PARTY.txt cargo build --locked --release --target "$TARGET" -p contextd --bin mcp-context-manager
 OUTPUT="/workspace/dist/$MCP_OUTPUT_NAME"
 cp "$CARGO_TARGET_DIR/$TARGET/release/mcp-context-manager" "$OUTPUT"
 chmod 0755 "$OUTPUT"

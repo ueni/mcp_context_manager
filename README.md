@@ -119,9 +119,10 @@ Agents add structured claims and consolidate revisioned pages; the native server
 stores and searches generated state while repository sources remain read-only.
 The shared wiki, bounded automatic wiki evidence in packs, persisted bounded
 caches, optional PDF companion and optional terminal monitor are accepted
-extensions of the context layer. `contextd` remains headless, with no browser
-or web UI, network download, PDF extraction, OCR or model inference. The
-monitor (`monitor.py`) and allowlisted PDF worker run as external clients.
+extensions of the context layer. `contextd` is headless by default and offers
+an opt-in embedded operator web app over HTTP. Network download, PDF extraction,
+OCR and model inference remain outside the server. The
+monitor (`monitor.py`), allowlisted PDF worker and standalone update bridge run externally.
 See the [threat model](doc/threat-model.md) for their trust boundaries.
 
 Git worktrees keep their path-derived `project_id`, source index, cache,
@@ -449,7 +450,126 @@ MCP_CONTEXT_STATE_DIR="$HOME/.local/state/mcp-context-manager" \
 
 Use `--version` to inspect the embedded release version.
 
+### Standalone updates (Linux systemd user service)
+
+Use Python 3.11 or newer. Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+and make it available in the user service's PATH. Obtain the release's
+`mcp_context_update.py`, binary, `SHA256SUMS` and
+`SHA256SUMS.sigstore.json`. Verify the checksum signature before the initial
+installation using:
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity https://github.com/ueni/mcp_context_manager/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+sha256sum --ignore-missing --check SHA256SUMS
+```
+
+Confirm that both the executable and updater report OK.
+
+Set `VERSION` to the verified release version and install the glibc files into the default layout:
+
+```bash
+mkdir -p ~/.local/bin
+install -m 755 "mcp-context-manager-${VERSION}-linux-x86_64-glibc" "$HOME/.local/bin/mcp-context-manager-${VERSION}"
+ln -s "mcp-context-manager-${VERSION}" ~/.local/bin/mcp-context-manager
+install -m 755 mcp_context_update.py ~/.local/bin/mcp_context_update.py
+```
+
+Use the Setup page's systemd user unit with the symlink as its program,
+`~/.local/state/mcp-context-manager` as its state folder and port 8000, saved
+as `~/.config/systemd/user/mcp-context-manager.service`. Enable and start it
+with `systemctl --user enable --now mcp-context-manager.service`.
+
+Run one of these commands to install or change the update mode:
+
+```bash
+python3 ~/.local/bin/mcp_context_update.py install
+python3 ~/.local/bin/mcp_context_update.py install --auto
+```
+
+Manual mode checks daily with a randomized delay and shows available updates
+in the operator app. Update now requests installation. Automatic mode also
+installs eligible releases daily. To check or apply immediately, use
+`check` or `apply` in place of `install`; to allow a new major version use
+`apply --major`. To remove the timer and request watcher use `remove`.
+Specify `--bin-dir`, `--state-dir`, `--service`, `--health-url` or
+`--flavor musl` before the command to match a different installation.
+For authenticated health checks, supply `MCP_HTTP_BEARER_TOKEN` to the
+updater's environment (including the systemd user manager for timer/path runs).
+`apply --release-dir DIR` uses local release files with the same verification.
+
+The bridge verifies the exact release workflow identity and issuer, verifies
+both file hashes and checks the new executable's version before changing the
+symlink. It restarts the user service, waits up to 180 seconds for the expected
+health version, then replaces its own script. Old versioned binaries remain
+available on disk. A failure after the symlink change is reported without
+rollback. A compromised trusted release workflow can sign malicious binaries
+or update scripts and execute code as the service user. The server only reads
+bounded update status and writes an empty request file.
+
+
 ## HTTP transport and security
+
+Set `MCP_HTTP_WEB_UI=1` with `MCP_TRANSPORT=streamable-http` and open
+`http://127.0.0.1:8000/ui/`. The embedded app displays diagnostics and project
+measurements, provides maintenance controls and generates local service and
+client configuration snippets. The app uses sessionless MCP on the same origin.
+It asks for a bearer token after HTTP 401 and holds it only in page memory.
+The overview shows server condition and project discovery. Project status combines
+measurements and maintenance actions. Remove expired entries prunes only expired
+or inactive cache entries. Usage monitoring requires confirmation when enabled.
+Use Ctrl/Cmd+K to navigate or run actions. The theme preference is the only value
+persisted in local storage. Polling pauses in hidden tabs and can be paused manually.
+The app keeps the last snapshot on connection loss and uses cached discovery
+between full scans.
+Setup values are processed locally in the browser. The generated Compose
+configuration admits its internal health check independently of the published
+port. For HTTP port 80, browser-origin allowlists use the normalized origins
+`http://localhost` and `http://127.0.0.1` without a port suffix; the enabled
+web app also accepts these origins when the server uses its default allowlist.
+
+The Cache, Wiki and Tools pages offer project-scoped stored
+and in-memory cache entries, wiki search in this project or across admitted
+projects, and MCP tool parameters and resources. Entries and source excerpts
+open on demand as bounded plain text. Cache browsing redacts values and leaves
+cache hit counters, expiry and eviction order untouched. File cache entries
+expose only repository-relative paths and sizes. `state_browser` defaults to
+`state_source="stored"`; select `state_source="memory"` to inspect live caches.
+List responses flag omitted entries with `truncated`.
+
+The React and TypeScript frontend uses Vite, Tailwind CSS, React Aria Components,
+and TanStack Query. Rust embeds the committed `src/contextd/web/dist/` files, so
+a plain Cargo build requires no Node.js. CMake release builds require npm on
+the host. To rebuild after frontend changes, use Node.js 22 and run the locked
+npm workflow:
+
+```bash
+cd src/contextd/web
+npm ci --no-audit --no-fund
+npm run lint
+npm test
+npm run build
+```
+
+Commit the regenerated `dist/` with the sources. The build records the npm
+packages that contribute code and the embedded IBM Plex fonts in
+`dist/bundled-packages.json`. The lockfile fixes the npm supply chain. Release
+builds provide full third-party notices on the operator Licences page. The network
+setup option requires the same public HTTPS origin and HTTPS authorization server
+metadata as the server. Direct HTTP is unencrypted.
+
+For a remote installation bound to loopback, forward the server port through SSH:
+
+```bash
+ssh -N -L 8000:127.0.0.1:8000 user@server
+```
+
+Open the same local URL while the tunnel is active. If explicit Host or Origin
+allowlists are configured, include the forwarded browser host and origin.
+The app shares the server's admission policy and privileges. See the
+[threat model](doc/threat-model.md) for deployment risks.
+
 
 Both stdio and Streamable HTTP support MCP revisions `2024-11-05`,
 `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`. The older
@@ -466,8 +586,8 @@ protocol generations.
 Streamable HTTP clients connect to `http://localhost:8000/mcp`. All HTTP routes
 enforce exact Host validation. Browser requests with an `Origin` header also
 require an exact allowed origin. Optional bearer authentication applies to
-every route, including health, except the OAuth Protected Resource Metadata
-discovery route:
+every route, including health and diagnostics, except OAuth Protected Resource
+Metadata discovery and the optional static operator web assets:
 
 ```bash
 MCP_HTTP_BEARER_TOKEN='replace-me' \
@@ -499,6 +619,8 @@ HTTP routes:
 | `GET /v1/mcp/tools` | Diagnostic list of public context tool names. |
 | `POST /v1/context/pack` | Direct `context_pack.v2`; accepts `prompt` or the REST-only alias `task`. |
 | `GET /v1/context/references/{reference_id}` | Direct reference resolution. |
+| `GET /v1/diagnostics` | Web app configuration and validated update status, when enabled. |
+| `POST /v1/update` | Web app update request (202), or conflict (409) if unavailable. |
 
 Stdio remains the default transport when `MCP_TRANSPORT` is omitted.
 
@@ -520,7 +642,8 @@ Stdio remains the default transport when `MCP_TRANSPORT` is omitted.
 | `MCP_CONTEXT_UID`, `MCP_CONTEXT_GID` | Compose image user ids, default `1000:1000`. |
 | `MCP_TRANSPORT` | `stdio` or `streamable-http`. |
 | `HOST`, `PORT` | HTTP bind address and port. |
-| `MCP_HTTP_BEARER_TOKEN` | Optional pre-provisioned bearer token for HTTP routes other than Protected Resource Metadata discovery. |
+| `MCP_HTTP_WEB_UI` | Set to `1` to enable the embedded HTTP operator web app (default off). |
+| `MCP_HTTP_BEARER_TOKEN` | Optional pre-provisioned bearer token for HTTP data routes, with exemptions for Protected Resource Metadata discovery and static operator assets. |
 | `MCP_HTTP_PUBLIC_BASE_URL` | Optional canonical public HTTP origin; required with bearer auth. Controls metadata identifiers. |
 | `MCP_HTTP_AUTHORIZATION_SERVERS` | Comma-separated authorization-server URLs advertised by Protected Resource Metadata. Required with bearer auth. |
 | `MCP_HTTP_ALLOWED_HOSTS` | Comma-separated exact Host values. |
@@ -660,6 +783,7 @@ cargo run -p context-testkit --bin benchmark-context-pack-load --quiet
 cargo xtask license-check
 cargo audit --deny warnings
 cargo xtask sbom dist/mcp-context-manager.cdx.json
+cargo xtask notices dist/THIRD-PARTY.txt
 ```
 
 Build and smoke both standalone targets and the image:
@@ -686,8 +810,35 @@ cargo xtask release-version 2.0.0
 ```
 
 The release workflow builds locked glibc and musl executables, validates target
-and linkage, emits the Docker archive and SBOM, runs advisory and license checks,
+and linkage, emits the Docker archive and SBOM, runs advisory and licence checks,
 creates checksums, signs them, and publishes the versioned artifacts.
+
+Generate the release licence artifacts from the same checkout as the binaries:
+
+```bash
+(cd src/contextd/web && npm ci --no-audit --no-fund)
+cargo xtask license-check
+cargo xtask sbom dist/mcp-context-manager.cdx.json
+cargo xtask notices dist/THIRD-PARTY.txt
+```
+
+Attach `dist/mcp-context-manager.cdx.json`, `dist/THIRD-PARTY.txt` and
+`dist/THIRD-PARTY.json` to the release. The CycloneDX 1.6 SBOM includes Rust
+packages, npm lockfile packages, embedded fonts, vendored code, the Rust standard
+library and musl. Build-only, test-only and unused packages have `scope: excluded`.
+The UUID serial number is deterministic for the same inventory. The notices
+contain the licence expressions, available copyright information and deduplicated
+full licence texts for every shipped component. The licence check validates the
+shipped expressions and the availability of their texts. Packages without a
+source licence file use a standard text from `LICENSES/`. The Alpine base image
+packages are outside the scope of these artifacts.
+
+CMake generates and embeds both notices automatically. Run
+`mcp-context-manager --licenses` to print the text, or open Licences in the
+operator app to search components and read their notices. The Docker image also
+ships `/app/THIRD-PARTY.txt`. A plain Cargo build has no embedded notices and
+reports that they are only part of release builds. The generated notice files
+are release artifacts and are not committed.
 
 ## Cutover evidence
 
