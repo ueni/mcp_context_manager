@@ -40,7 +40,7 @@ sha2 = "0.10.9"
 # crates.io Tantivy release containing that upstream change is available.
 tantivy = { git = "https://github.com/quickwit-oss/tantivy.git", rev = "5ca39332002c2c87fb5d2abc707cf527b3319d42" }
 time = { version = "0.3.53", features = ["formatting", "parsing"] }
-tree-sitter = "0.26.11"
+tree-sitter = "0.27.3"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-go = "0.25.0"
@@ -55,7 +55,7 @@ tokio-util = "0.7.18"
 tower = { version = "0.5.3", features = ["util"] }
 url = "2.5.8"
 uuid = { version = "1.24.0", features = ["v4"] }
-walkdir = "2.5.0"
+walkdir = "3.1.1"
 
 [profile.release]
 codegen-units = 1
