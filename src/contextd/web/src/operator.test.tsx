@@ -449,7 +449,9 @@ const fields = {
 for (const reach of ["local", "network"])
   it(`generates all ${reach} setup outputs with escaped paths`, () => {
     const result = setup({ ...fields, reach });
-    expect(Object.keys(result)).toHaveLength(6);
+    expect(Object.keys(result)).toHaveLength(8);
+    expect(result["Manual updates"]).toContain("install");
+    expect(result["Automatic updates"]).toContain("install --auto");
     expect(result["systemd user unit"]).toContain(
       'ExecStart="/home/user/.local/bin/my program\\"$$%%"',
     );

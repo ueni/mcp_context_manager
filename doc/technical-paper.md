@@ -581,7 +581,17 @@ contract. Raw PDFs remain in temporary worker staging. No downloader, extractor,
 OCR engine, embedding dependency, or model inference runs in
 `contextd`. The server is headless by default. With `MCP_HTTP_WEB_UI=1`,
 HTTP serves embedded static assets at `/ui/` and bounded read-only configuration
-facts at `/v1/diagnostics` (schema `context_http.diagnostics.v1`). The browser
+facts at `/v1/diagnostics` (schema `context_http.diagnostics.v1`). Its optional
+`update` field contains validated `context_update.status.v1.json` data, with
+installed/latest versions (nullable when unknown), Unix time in seconds,
+state (`current`, `available`, `updating`, `updated`, `failed`), mode
+(`manual` or `auto`) and a diagnostic reason code (`none`, `major`,
+`check_failed`, `verification_failed`, `replacement_failed`, `restart_failed`,
+or `unhealthy`), or null when absent or invalid. The field is bounded to a
+4 KiB input file and contains no paths. The web-only
+`POST /v1/update` creates an empty request file for the installed external
+systemd user updater, subject to normal HTTP checks. It performs no process
+execution or installation itself. The browser
 uses sessionless MCP for project data and controls and generates setup snippets
 locally. Host and Origin checks apply to both routes, with static assets exempt
 from bearer authentication. The optional terminal monitor (`monitor.py`) browses wiki and

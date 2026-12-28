@@ -122,7 +122,7 @@ caches, optional PDF companion and optional terminal monitor are accepted
 extensions of the context layer. `contextd` is headless by default and offers
 an opt-in embedded operator web app over HTTP. Network download, PDF extraction,
 OCR and model inference remain outside the server. The
-monitor (`monitor.py`) and allowlisted PDF worker run as external clients.
+monitor (`monitor.py`), allowlisted PDF worker and standalone update bridge run externally.
 See the [threat model](doc/threat-model.md) for their trust boundaries.
 
 Git worktrees keep their path-derived `project_id`, source index, cache,
@@ -450,6 +450,65 @@ MCP_CONTEXT_STATE_DIR="$HOME/.local/state/mcp-context-manager" \
 
 Use `--version` to inspect the embedded release version.
 
+### Standalone updates (Linux systemd user service)
+
+Use Python 3.11 or newer. Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+and make it available in the user service's PATH. Obtain the release's
+`mcp_context_update.py`, binary, `SHA256SUMS` and
+`SHA256SUMS.sigstore.json`. Verify the checksum signature before the initial
+installation using:
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity https://github.com/ueni/mcp_context_manager/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+sha256sum --ignore-missing --check SHA256SUMS
+```
+
+Confirm that both the executable and updater report OK.
+
+Set `VERSION` to the verified release version and install the glibc files into the default layout:
+
+```bash
+mkdir -p ~/.local/bin
+install -m 755 "mcp-context-manager-${VERSION}-linux-x86_64-glibc" "$HOME/.local/bin/mcp-context-manager-${VERSION}"
+ln -s "mcp-context-manager-${VERSION}" ~/.local/bin/mcp-context-manager
+install -m 755 mcp_context_update.py ~/.local/bin/mcp_context_update.py
+```
+
+Use the Setup page's systemd user unit with the symlink as its program,
+`~/.local/state/mcp-context-manager` as its state folder and port 8000, saved
+as `~/.config/systemd/user/mcp-context-manager.service`. Enable and start it
+with `systemctl --user enable --now mcp-context-manager.service`.
+
+Run one of these commands to install or change the update mode:
+
+```bash
+python3 ~/.local/bin/mcp_context_update.py install
+python3 ~/.local/bin/mcp_context_update.py install --auto
+```
+
+Manual mode checks daily with a randomized delay and shows available updates
+in the operator app. Update now requests installation. Automatic mode also
+installs eligible releases daily. To check or apply immediately, use
+`check` or `apply` in place of `install`; to allow a new major version use
+`apply --major`. To remove the timer and request watcher use `remove`.
+Specify `--bin-dir`, `--state-dir`, `--service`, `--health-url` or
+`--flavor musl` before the command to match a different installation.
+For authenticated health checks, supply `MCP_HTTP_BEARER_TOKEN` to the
+updater's environment (including the systemd user manager for timer/path runs).
+`apply --release-dir DIR` uses local release files with the same verification.
+
+The bridge verifies the exact release workflow identity and issuer, verifies
+both file hashes and checks the new executable's version before changing the
+symlink. It restarts the user service, waits up to 180 seconds for the expected
+health version, then replaces its own script. Old versioned binaries remain
+available on disk. A failure after the symlink change is reported without
+rollback. A compromised trusted release workflow can sign malicious binaries
+or update scripts and execute code as the service user. The server only reads
+bounded update status and writes an empty request file.
+
+
 ## HTTP transport and security
 
 Set `MCP_HTTP_WEB_UI=1` with `MCP_TRANSPORT=streamable-http` and open
@@ -559,6 +618,8 @@ HTTP routes:
 | `GET /v1/mcp/tools` | Diagnostic list of public context tool names. |
 | `POST /v1/context/pack` | Direct `context_pack.v2`; accepts `prompt` or the REST-only alias `task`. |
 | `GET /v1/context/references/{reference_id}` | Direct reference resolution. |
+| `GET /v1/diagnostics` | Web app configuration and validated update status, when enabled. |
+| `POST /v1/update` | Web app update request (202), or conflict (409) if unavailable. |
 
 Stdio remains the default transport when `MCP_TRANSPORT` is omitted.
 

@@ -93,8 +93,16 @@ def main() -> int:
             text=True,
             stdout=subprocess.PIPE,
         ).stdout.strip()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 120
         while True:
+            running = subprocess.run(
+                ["docker", "inspect", "--format", "{{.State.Running}}", container],
+                check=True,
+                text=True,
+                stdout=subprocess.PIPE,
+            ).stdout.strip()
+            if running != "true":
+                raise RuntimeError("Docker image exited before readiness")
             try:
                 status, _, health = image_json(host, "GET", "/healthz")
                 if status == 200 and health is not None and health.get("ok") is True:

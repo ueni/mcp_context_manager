@@ -672,7 +672,9 @@ async fn validate_http_request(
         path.as_str(),
         "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp"
     );
-    if !state.web_ui && (path.starts_with("/ui/") || path == "/v1/diagnostics") {
+    if !state.web_ui
+        && (path.starts_with("/ui/") || matches!(path.as_str(), "/v1/diagnostics" | "/v1/update"))
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     let is_static = state.web_ui && web_ui::asset(&path).is_some();

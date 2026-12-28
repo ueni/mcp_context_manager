@@ -30,6 +30,7 @@ import {
   type Project,
 } from "./api";
 import { measurement, number, pruneResult, size, watcherState } from "./format";
+import { UpdateNotice } from "./UpdateNotice";
 import { SetupPage } from "./SetupPage";
 import { Browser } from "./Browser";
 import { LicencesPage } from "./LicencesPage";
@@ -536,6 +537,13 @@ export function App() {
           </button>
         </div>
         <div className="page">
+          <UpdateNotice
+            api={api}
+            status={config?.update}
+            serverVersion={config?.version}
+            refresh={diagnostics.refetch}
+            connectionLost={diagnostics.isError}
+          />
           <p role="status">
             {!message?.project || message.project === id ? message?.text : ""}
           </p>

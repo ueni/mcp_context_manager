@@ -82,7 +82,9 @@ For portable agent guidance, read
 - Keep this repository focused on compact context management for coding agents.
   Accepted scope includes shared wiki state and bounded pack evidence, persisted
   bounded caches, the optional external PDF companion, and the optional external
-  terminal operator monitor and opt-in embedded HTTP operator web app.
+  terminal operator monitor, opt-in embedded HTTP operator web app and external
+  standalone Linux updater. The web app may request an update through generated
+  state.
   `contextd` is headless by default, with no downloader, PDF extractor, OCR,
   or model inference. See the
   [threat model](doc/threat-model.md), [wiki validation](doc/wiki-validation.md),

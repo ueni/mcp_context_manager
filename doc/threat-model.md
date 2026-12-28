@@ -2,7 +2,7 @@
 
 This model describes the current native context layer, including the accepted
 shared wiki, bounded automatic pack evidence, persisted caches, optional external
-PDF worker and terminal monitor. See [scope and traceability](../README.md#integration-traceability),
+PDF worker, standalone updater and terminal monitor. See [scope and traceability](../README.md#integration-traceability),
 [architecture](technical-paper.md), [wiki validation](wiki-validation.md) and
 [cache-removal and migration limits](cache-removal-validation.md). Later changes
 include repository-owned wiki state for registered Git worktrees, symlink-safe
@@ -19,6 +19,29 @@ PDF job claiming across worktrees.
 | Server to agent or monitor | Compact evidence, resolved excerpts, generated-state records and diagnostics. Clients may display, copy or act on attacker-controlled content. The terminal monitor is an external MCP client. |
 | Publisher to external worker to server | Supplied URLs, DNS answers, redirects, PDF bytes, extracted text, rights assertions and hashes. The worker has network access and invokes Poppler; `contextd` only queues jobs and validates submitted results. |
 | Host to generated state | LMDB records, indexes, checkpoints, and operator credentials. Host processes and backups with access to state are inside the deployment trust boundary. |
+
+The standalone update bridge (`scripts/mcp_context_update.py`) is an external
+Linux systemd user service. The operator installs cosign using its
+[installation guide](https://docs.sigstore.dev/cosign/system_config/installation/)
+and selects manual daily checks or automatic daily installation with
+`install --auto`. Both modes enable an update-request path unit. The enabled
+web app uses the normal Host, Origin and bearer checks to request an update
+by creating an empty file. Diagnostics exposes only bounded validated status.
+The bridge restricts remote release sources and redirects to GitHub,
+closes intermediate redirects without reading their bodies, and bypasses environment
+proxies for health checks. A lock in the resolved binary directory serializes
+updates that share an installation, even with separate state directories. It requires the exact release workflow certificate identity and GitHub Actions
+issuer, and verifies both binary and script hashes even for local release
+files. The server downloads no release files and starts no processes.
+
+A compromised trusted release workflow can sign malicious binaries and scripts
+that run as the service user, accessing its repositories, generated state,
+credentials and other user files. Automatic mode increases the opportunity
+for a compromised release to execute without operator review. Local processes
+with access to the install and state folders are already inside the trust
+boundary. Major upgrades require explicit authorization through the bridge.
+A failed restart or failed health check after symlink replacement leaves the
+new version selected.
 
 ## Controls, failure modes and residual risks
 
