@@ -33,7 +33,7 @@ rmcp = { version = "=3.17.0", default-features = false, features = [
 schemars = "1.1.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 # Tantivy 0.26.1 constrains `lru` to the RustSec-advised 0.16 line. Upstream
 # merged the patched `lru` 0.18.2 in quickwit-oss/tantivy#3034, but has not yet
 # published a compatible release. Keep this immutable revision until the first
